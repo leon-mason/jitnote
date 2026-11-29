@@ -13,6 +13,7 @@ Jitnote (记特, pronounced like "Git") keeps your notes in **your own** private
 - **Conflicts never lose data**: if the same note was edited in two places, sync lists it and asks which side wins. The version you did not pick stays in history.
 - **WYSIWYG**: you see an ordinary note (headings, bold, lists, to-dos, tables). What's saved is standard Markdown that Obsidian / Typora can open directly.
 - **Works with existing repositories**: use your Obsidian or Typora notes repository as-is. Existing files and image references are left untouched.
+- **Opens a folder your computer already has** (Mac, Windows): a notes folder or project folder that is already managed by Git opens as a notebook, with no download; syncing goes through the address it already has, using this computer's own key or stored credential, so no account is needed in the app.
 
 > **Status**: early version. There is an Android client, a Mac client and a Windows 11 client. The UI is Chinese only. Feedback is welcome; please keep a backup of important notes on your computer.
 >
@@ -66,6 +67,8 @@ Requires a Mac with Apple silicon and a recent macOS (currently the same version
 
 **Where notebooks live**: when you add a notebook the app shows where it will be saved — by default `~/Jitnote/<repository name>`; "更改…" lets you pick your own **empty folder** (the picker can create one). The place cannot be changed afterwards. Click the notebook name at the top of the left column and choose "打开文件夹" (Open folder) to see it in Finder, or "复制路径" (Copy path) to give it to an AI tool such as Claude Code or Cursor as its project folder. The folder is an ordinary Git repository: it does not matter if the AI edits files or even commits; sync uploads it all. A note that is open in the app and gets changed by another program shows the new text right away. Do not put a notebook in a folder that iCloud Drive or Dropbox syncs: they fight with the notebook's own sync. Removing a notebook deletes its folder if it is in the default place; a folder you picked is left exactly as it is.
 
+**Opening a folder your computer already has**: "添加笔记本" (Add notebook) has a third choice, "打开本地文件夹" (Open a local folder), next to "新建" and "用已有的". Pick a folder that already has version history and it becomes a notebook: none of its files are touched, its cloud address is not changed, and it belongs to no account, so it works even with none connected. Sync follows that address: an SSH address uses this computer's keys, an HTTPS one uses whatever the system Git already stored, and a folder with no address simply records a version here. None of the three asks you for a token. If this computer has never met that host, or the key needs a passphrase, sync says so and stops; the app never trusts a host on your behalf.
+
 ## Usage (Windows)
 
 Requires Windows 11, 64-bit. Windows 10 and earlier are not supported, and this version has no ARM package.
@@ -76,6 +79,8 @@ Requires Windows 11, 64-bit. Windows 10 and earlier are not supported, and this 
 4. When a new version is out, the download opens the folder that contains the new exe. Quit Jitnote, then replace the current exe with the new one. Do not overwrite the program while it is still running.
 
 **Where notebooks live**: the default folder is `Jitnote\<repository name>` in your user profile. "更改…" picks your own **empty** folder. `desktop.ini` and `Thumbs.db` do not count as content. The place cannot be changed afterwards. Settings can open the folder in File Explorer or copy the path. Do not put a notebook in OneDrive, Dropbox or iCloud. Removing a notebook deletes the folder when it is in the default place; a folder you picked is left as it is. The cloud copy is never deleted. If the folder cannot be found, you can check again, pick the original folder, or download it again to the same place.
+
+**Opening a folder your computer already has**: "添加笔记本" also offers "打开本地文件夹". A folder that already has version history opens as a notebook that you can write in right away; its files and its cloud address are left alone, and it needs no account. Sync uses its own address with this computer's own key or stored credential, and records a version here when the folder has no address at all. When such a folder cannot be found, the only choices are "重新检查" (Check again) and "重新选择文件夹…" (Pick the folder again) — there is no download back to the same place, because there is no cloud copy of it.
 
 ## Development
 
