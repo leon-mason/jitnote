@@ -44,6 +44,17 @@ public sealed class PendingConflict : IEquatable<PendingConflict>
 public sealed record RemoteTarget(string Name, string Branch);
 
 /// <summary>
+/// Whose credential may be used when a remote says no. A notebook tied to an account uses the token
+/// the user connected; a folder the user already worked in has no token, so it borrows whatever this
+/// computer already has for its own address.
+/// </summary>
+public enum RemoteAuthentication
+{
+    Account,
+    ThisComputer,
+}
+
+/// <summary>
 /// <paramref name="Committed"/> is true when a sync recorded this computer's changes as a version;
 /// <paramref name="Pushed"/> stays false when the folder has no remote, where a sync ends at the version.
 /// </summary>

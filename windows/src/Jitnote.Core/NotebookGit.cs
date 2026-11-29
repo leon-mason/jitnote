@@ -90,16 +90,137 @@ public sealed class NotebookGit
         });
     }
 
-    public SyncResult Sync(Credentials? credentials, Author author, string device, IReadOnlyDictionary<string, Side>? choices = null)
+    public SyncResult Sync(Credentials? credentials, Author author, string device,
+        IReadOnlyDictionary<string, Side>? choices = null, RemoteAuthentication authentication = RemoteAuthentication.Account)
     {
+        var chosen = choices ?? new Dictionary<string, Side>();
         try
         {
-            return WithRepo(repo => SyncInternal(repo, credentials, author, device, choices ?? new Dictionary<string, Side>()));
+            return WithRepo(repo => SyncInternal(repo, credentials, author, device, chosen));
         }
         catch (Exception error)
         {
+            // An address reached over SSH is the user's own setup, so its refusals need their own words:
+            // the account message below would send them to a screen that cannot help.
+            if (ClassifySsh(error, SshRemoteUrl()) is { } ssh) throw ssh;
+            if (authentication == RemoteAuthentication.ThisComputer) return SyncAsThisComputer(error, author, device, chosen);
             throw Classify(error);
         }
+    }
+
+    /// <summary>
+    /// A folder the user already worked in has no token here. When its own address says the credential
+    /// is missing, this computer's Git is asked for what it stored, and the sync is tried once more with
+    /// that answer. Nothing is written anywhere; a refusal keeps the version already recorded.
+    /// </summary>
+    SyncResult SyncAsThisComputer(Exception error, Author author, string device, IReadOnlyDictionary<string, Side> choices)
+    {
+        var url = HttpsRemoteUrl();
+        if (url == null)
+            throw new SyncException(SyncErrorKind.Auth, "连不上这个文件夹的云端：这台电脑上没有它的凭据。请先在平时用的工具里确认它能同步，再回来试。");
+        if (!IsAuthenticationFailure(error))
+        {
+            // Not a missing credential: the network or the remote itself said no.
+            throw Classify(error);
+        }
+        var answer = SystemGit.Ask(url);
+        switch (answer.Kind)
+        {
+            case CredentialAnswerKind.NoGit:
+                throw new SyncException(SyncErrorKind.Auth, "这台电脑上没有装 Git，记特没法取它存下的凭据。装好它，或者在平时用的工具里同步，本地修改都已经保存。");
+            case CredentialAnswerKind.None:
+                throw new SyncException(SyncErrorKind.Auth, "连不上这个文件夹的云端：这台电脑上没有存下它的凭据。请先在平时用的工具里同步一次，再回来试。本地修改都已经保存。");
+        }
+        try
+        {
+            return WithRepo(repo => SyncInternal(repo, answer.Credentials, author, device, choices));
+        }
+        catch (Exception retry)
+        {
+            var failure = Classify(retry);
+            if (failure.Kind != SyncErrorKind.Auth) throw failure;
+            throw new SyncException(SyncErrorKind.Auth, "连不上这个文件夹的云端：这台电脑上存下的凭据没有通过。请先在平时用的工具里同步一次，再回来试。本地修改都已经保存。");
+        }
+    }
+
+    string? RemoteUrl()
+    {
+        return WithRepo<string?>(repo =>
+        {
+            var target = RemoteTargetFor(repo, BranchName(repo));
+            return target == null ? null : repo.Network.Remotes[target.Name]?.Url;
+        });
+    }
+
+    string? SshRemoteUrl()
+    {
+        var url = RemoteUrl();
+        return url != null && IsSsh(url) ? url : null;
+    }
+
+    string? HttpsRemoteUrl()
+    {
+        var url = RemoteUrl();
+        return url != null && url.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ? url : null;
+    }
+
+    /// <summary>`ssh://host/path` and `user@host:path` are SSH; everything else is left to the ordinary wording.</summary>
+    public static bool IsSsh(string url)
+    {
+        if (url.StartsWith("ssh://", StringComparison.OrdinalIgnoreCase)) return true;
+        var at = url.IndexOf('@');
+        if (at <= 0) return false;
+        var colon = url.IndexOf(':', at);
+        if (colon < 0) return false;
+        // A slash before the colon means this is a path, not host:path.
+        var slash = url.IndexOf('/', at);
+        return slash < 0 || slash > colon;
+    }
+
+    public static string HostOf(string url)
+    {
+        if (url.StartsWith("ssh://", StringComparison.OrdinalIgnoreCase))
+        {
+            var rest = url.Substring("ssh://".Length);
+            var at = rest.IndexOf('@');
+            if (at >= 0) rest = rest.Substring(at + 1);
+            var slash = rest.IndexOf('/');
+            if (slash >= 0) rest = rest.Substring(0, slash);
+            var colon = rest.IndexOf(':');
+            return colon >= 0 ? rest.Substring(0, colon) : rest;
+        }
+        var somewhere = url.IndexOf('@');
+        if (somewhere >= 0)
+        {
+            var end = url.IndexOf(':', somewhere);
+            if (end > somewhere) return url.Substring(somewhere + 1, end - somewhere - 1);
+        }
+        return url;
+    }
+
+    /// <summary>
+    /// An SSH refusal says what to do about it, without the account words that would send the user to a
+    /// screen with no token in it. Null means the error came from somewhere else and keeps its wording.
+    /// </summary>
+    public static SyncException? ClassifySsh(Exception error, string? url)
+    {
+        if (url == null) return null;
+        var host = HostOf(url);
+        var text = (error.Message ?? "").ToLowerInvariant();
+        if (ContainsAny(text, "host key", "hostkey", "known host", "certificate"))
+            return new SyncException(SyncErrorKind.Network, "这台电脑还没连过「" + host + "」，记特不会替你跟它建立信任。请先在命令提示符里连一次，确认是它本人，再回来同步。");
+        if (ContainsAny(text, "public key", "publickey", "permission denied", "authentication", "credentials", "no more authentication"))
+            return new SyncException(SyncErrorKind.Auth, "连不上「" + host + "」：这台电脑上没有可用的密钥，或者密钥需要口令。请先在命令提示符里用这个地址连一次。密钥不叫默认名字、或者靠设置里的别名指定时，记特找不到它。");
+        if (ContainsAny(text, "unsupported", "not supported", "no support"))
+            return new SyncException(SyncErrorKind.Network, "连不上「" + host + "」：记特这个版本还用不了这种地址。请先在平时用的工具里同步，本地修改都已经保存。");
+        return null;
+    }
+
+    /// <summary>True when the failure is "no credential" rather than the network saying no.</summary>
+    static bool IsAuthenticationFailure(Exception error)
+    {
+        var text = (error.Message ?? "").ToLowerInvariant();
+        return ContainsAny(text, "authentication", "401", "403", "not authorized", "not permitted", "credentials", "too many redirects");
     }
 
     public IReadOnlyList<Version> History(string path, int max = 200)

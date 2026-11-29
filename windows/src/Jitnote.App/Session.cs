@@ -548,8 +548,9 @@ public sealed class Session
             var credentials = account != null ? CredentialsOf(account) : null;
             var git = Git(notebook);
             git.WritesIdentity = notebook.Kind == NotebookKind.CLOUD;
+            var authentication = account != null ? RemoteAuthentication.Account : RemoteAuthentication.ThisComputer;
             var choices = Choices.Count == 0 ? null : new Dictionary<string, Side>(Choices);
-            var result = await Task.Run(() => git.Sync(credentials, author, Device, choices));
+            var result = await Task.Run(() => git.Sync(credentials, author, Device, choices, authentication));
             notebook.LastSyncAt = AppJson.NowMillis();
             notebook.LastSyncError = null;
             if (result.Pending.Count > 0)
