@@ -87,6 +87,16 @@ enum NotebookGitTests {
         }
     }
 
+    /// An ordinary working copy the user might already have, with nothing set up for the app.
+    static func workingCopy(_ folder: URL) throws -> NotebookGit {
+        Git2.initialize()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var repo: OpaquePointer?
+        try Git2.check(git_repository_init(&repo, folder.path, 0))
+        git_repository_free(repo)
+        return NotebookGit(workTree: folder)
+    }
+
     static func withRepo<T>(_ git: NotebookGit, _ body: (OpaquePointer) throws -> T) throws -> T {
         var repo: OpaquePointer?
         try Git2.check(git_repository_open(&repo, git.workTree.path))
@@ -657,6 +667,102 @@ enum NotebookGitTests {
             try expect(FileManager.default.fileExists(atPath: "/etc/ssl/cert.pem"))
             // Fails if the TLS library behind libgit2 stops accepting a certificate file.
             try expectEqual(gn_use_system_certificates(), 0)
+        },
+
+        // MARK: - A folder that was already the user's (design.md「用已有的仓库做笔记本」)
+
+        TestCase("aFolderWithNoRemoteSavesAVersionAndUploadsNothing") { root in
+            let git = try workingCopy(root.appendingPathComponent("mine"))
+            git.writesIdentity = false
+            try setConfig(git, "user.name", "Someone")
+            try setConfig(git, "user.email", "someone@example.com")
+            try write(git, "note.md", "hello")
+
+            let result = try sync(git)
+            try expect(result.committed, "the change is saved as a version")
+            try expect(!result.pushed && !result.pulled, "there is nothing to upload")
+            try expect(!FileManager.default.fileExists(atPath: git.workTree.appendingPathComponent(".git/refs/remotes").path),
+                       "no remote-tracking refs are invented")
+            try expect(!(try git.hasUnsyncedWork()), "a saved version is not \"unsynced\"")
+
+            let again = try sync(git)
+            try expect(!again.committed, "nothing changed, nothing saved")
+        },
+
+        TestCase("anUncommittedChangeIsUnsyncedEvenWithoutARemote") { root in
+            let git = try workingCopy(root.appendingPathComponent("mine"))
+            git.writesIdentity = false
+            try setConfig(git, "user.name", "Someone")
+            try setConfig(git, "user.email", "someone@example.com")
+            try write(git, "note.md", "hello")
+            try expect(try git.hasUnsyncedWork())
+            try sync(git)
+            try expect(!(try git.hasUnsyncedWork()))
+            try write(git, "note.md", "hello again")
+            try expect(try git.hasUnsyncedWork())
+        },
+
+        TestCase("aBranchWithAnUpstreamSyncsWithThatRemoteRatherThanOrigin") { root in
+            let origin = try Cloud(root.appendingPathComponent("a"))
+            let upstream = try Cloud(root.appendingPathComponent("b"))
+            let device = try origin.device("device")
+            try withRepo(device) { repo in
+                var remote: OpaquePointer?
+                try Git2.check(git_remote_create(&remote, repo, "upstream", upstream.url))
+                git_remote_free(remote)
+            }
+            try setConfig(device, "branch.main.remote", "upstream")
+            try setConfig(device, "branch.main.merge", "refs/heads/main")
+
+            try write(device, "note.md", "from the device")
+            let result = try sync(device)
+            try expect(result.pushed)
+            try expect(try upstream.device("check-upstream").history("note.md").isEmpty == false, "the version reached the upstream")
+            try expect(try origin.device("check-origin").history("note.md").isEmpty, "origin was left alone")
+        },
+
+        TestCase("theCommitNameComesFromTheFolderThenFromThisMac") { root in
+            let saved = NotebookGit.globalConfigPath
+            defer { NotebookGit.globalConfigPath = saved }
+
+            let git = try workingCopy(root.appendingPathComponent("mine"))
+            NotebookGit.globalConfigPath = root.appendingPathComponent("no-such-file")
+            try expect(git.localAuthor() == nil, "nowhere to take a name from")
+
+            try setConfig(git, "user.name", "Folder Name")
+            try expect(git.localAuthor() == nil, "a name without an email is not enough")
+            try setConfig(git, "user.email", "folder@example.com")
+            try expectEqual(git.localAuthor(), Author(name: "Folder Name", email: "folder@example.com"))
+
+            // A folder that was set up elsewhere still gets the machine's name and email.
+            let bare = try workingCopy(root.appendingPathComponent("bare"))
+            let global = root.appendingPathComponent("gitconfig")
+            try "[user]\n\tname = This Mac\n\temail = mac@example.com\n".write(to: global, atomically: true, encoding: .utf8)
+            NotebookGit.globalConfigPath = global
+            try expectEqual(bare.localAuthor(), Author(name: "This Mac", email: "mac@example.com"))
+        },
+
+        TestCase("openingAWorkingCopyChangesNoneOfItsFilesOrSettings") { root in
+            let folder = root.appendingPathComponent("mine")
+            let git = try workingCopy(folder)
+            try setConfig(git, "user.name", "Someone")
+            try setConfig(git, "user.email", "someone@example.com")
+            try write(git, "note.md", "hello")
+            try sync(git)
+            try withRepo(git) { repo in
+                var remote: OpaquePointer?
+                try Git2.check(git_remote_create(&remote, repo, "origin", "https://example.com/mine.git"))
+                git_remote_free(remote)
+            }
+
+            let config = try String(contentsOf: folder.appendingPathComponent(".git/config"), encoding: .utf8)
+            let note = try String(contentsOf: folder.appendingPathComponent("note.md"), encoding: .utf8)
+            let opened = NotebookGit(workTree: folder)
+            try expectEqual(try opened.originUrl(), "https://example.com/mine.git")
+            _ = try opened.localAuthor()
+            _ = try opened.hasUnsyncedWork()
+            try expectEqual(try String(contentsOf: folder.appendingPathComponent(".git/config"), encoding: .utf8), config)
+            try expectEqual(try String(contentsOf: folder.appendingPathComponent("note.md"), encoding: .utf8), note)
         },
     ]
 }

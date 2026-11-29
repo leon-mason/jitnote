@@ -21,12 +21,12 @@ struct MainView: View {
                         .id(notebook.id)
                 }
             } else if notebooks.state.accounts.isEmpty {
-                Welcome { addingAccount = true }
+                Welcome(onConnect: { addingAccount = true }, onOpenFolder: { addingNotebook = true })
             } else {
                 VStack(spacing: 16) {
                     Image(systemName: "books.vertical").font(.system(size: 44)).foregroundStyle(.tint)
                     Text("还没有笔记本").font(.title2)
-                    Text("笔记本就像一个文件夹，里面可以放很多篇笔记。\n新建一个，或者用账号里已有的。")
+                    Text("笔记本就像一个文件夹，里面可以放很多篇笔记。\n新建一个，用账号里已有的，或者打开电脑上已有的文件夹。")
                         .multilineTextAlignment(.center).foregroundStyle(.secondary)
                     Button("添加笔记本") { addingNotebook = true }.controlSize(.large).buttonStyle(.borderedProminent)
                 }
@@ -45,7 +45,9 @@ struct MainView: View {
 }
 
 struct Welcome: View {
-    let onStart: () -> Void
+    let onConnect: () -> Void
+    /// For people who already keep notes on this Mac: no account is needed to open such a folder.
+    let onOpenFolder: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -55,9 +57,11 @@ struct Welcome: View {
                 .font(.title3)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Button("第一步：连接云端账号", action: onStart)
+            Button("第一步：连接云端账号", action: onConnect)
                 .controlSize(.large)
                 .buttonStyle(.borderedProminent)
+            Button("或者，打开电脑上已有的文件夹", action: onOpenFolder)
+                .buttonStyle(.link)
         }
         .frame(maxWidth: 520)
         .padding(40)
@@ -957,7 +961,13 @@ private struct Sidebar: View {
         Menu {
             ForEach(notebooks.state.notebooks) { other in
                 Button { notebooks.setCurrent(other.id) } label: {
-                    if other.id == notebook.id { Label(other.name, systemImage: "checkmark") } else { Text(other.name) }
+                    if other.id == notebook.id {
+                        Label(other.name, systemImage: "checkmark")
+                    } else if other.kind == .localFolder {
+                        Label(other.name, systemImage: "folder")
+                    } else {
+                        Text(other.name)
+                    }
                 }
             }
             Divider()

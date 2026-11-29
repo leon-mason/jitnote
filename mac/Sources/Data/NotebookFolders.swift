@@ -44,6 +44,30 @@ enum NotebookFolders {
         return nil
     }
 
+    /// Why [folder], which the user already works in, cannot become a notebook of its own, or nil when it can.
+    /// Unlike `problem(with:)` the folder is expected to have content: it is the user's own working copy,
+    /// and opening it reads nothing and writes nothing. Both nesting directions are refused — a notebook's
+    /// file tree must never show another notebook.
+    static func existingRepositoryProblem(with folder: URL, otherNotebooks: [URL] = []) -> String? {
+        var isFolder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isFolder), isFolder.boolValue else {
+            return "找不到这个文件夹。"
+        }
+        var isGitFolder: ObjCBool = false
+        let git = folder.appendingPathComponent(".git")
+        guard FileManager.default.fileExists(atPath: git.path, isDirectory: &isGitFolder) else {
+            return "这个文件夹里没有版本记录，记特打不开它。想新建笔记本请用「新建」，想下载云端的请用「用已有的」。"
+        }
+        // A worktree or submodule keeps its `.git` as a file pointing elsewhere; the rest of the app
+        // treats such a folder as gone, so it cannot be opened either.
+        guard isGitFolder.boolValue else { return "这个文件夹是别处的一个副本，记特现在打不开这样的文件夹。" }
+        let path = canonical(folder)
+        for other in otherNotebooks.map(canonical) where path == other || path.hasPrefix(other + "/") || other.hasPrefix(path + "/") {
+            return "这个文件夹和另一个笔记本重叠（一个在另一个里面），不能同时打开。"
+        }
+        return nil
+    }
+
     /// Whether the folder of a notebook cannot be used: it was moved or deleted, or the drive it is on is not
     /// plugged in. A folder that exists but has no `.git` (emptied, or made again by a mount point) counts too.
     static func isMissing(_ folder: URL) -> Bool {

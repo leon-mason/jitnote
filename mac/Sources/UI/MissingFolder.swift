@@ -54,7 +54,10 @@ struct MissingFolderView: View {
                             .help("硬盘重新插上后点这里")
                         Button("重新选择文件夹…", action: choose)
                             .help("文件夹被移到了别处，指给 App 看")
-                        Button("重新下载到原位置…") { confirmingDownload = true }
+                        // A local folder has no cloud copy to download: the only way back is pointing at it.
+                        if notebook.kind == .cloud {
+                            Button("重新下载到原位置…") { confirmingDownload = true }
+                        }
                     }
                     Text("文件夹只是被移走了？选「重新选择文件夹」指向它，还没同步的修改都在里面。\n文件夹已经没了？选「重新下载」，把云端的内容放回原位置（还没同步的修改就没有了）。")
                         .font(.caption)

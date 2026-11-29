@@ -61,7 +61,12 @@ struct ManageNotebooksView: View {
                 List(notebooks.state.notebooks) { notebook in
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(notebook.name).font(.headline)
+                            HStack(spacing: 6) {
+                                Text(notebook.name).font(.headline)
+                                if notebook.kind == .localFolder {
+                                    Label("本地文件夹", systemImage: "folder").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
                             if notebooks.folderChecks >= 0 && NotebookFolders.isMissing(notebooks.dir(notebook)) {
                                 Label("找不到这个笔记本的文件夹", systemImage: "folder.badge.questionmark")
                                     .font(.caption).foregroundStyle(.orange)
@@ -96,8 +101,10 @@ struct ManageNotebooksView: View {
             }
             Divider()
             HStack {
-                Button("添加笔记本…") { adding = true }.disabled(notebooks.state.accounts.isEmpty)
-                if notebooks.state.accounts.isEmpty { Text("请先在「云端账号」里连接账号").foregroundStyle(.secondary).font(.caption) }
+                Button("添加笔记本…") { adding = true }
+                if notebooks.state.accounts.isEmpty {
+                    Text("可以打开电脑上已有的文件夹，也可以先在「云端账号」里连接账号").foregroundStyle(.secondary).font(.caption)
+                }
                 Spacer()
             }
             .padding(12)
@@ -128,6 +135,10 @@ struct ManageNotebooksView: View {
     private var removalMessage: String {
         guard let removing else { return "" }
         let path = notebooks.dir(removing.notebook).path
+        if removing.notebook.kind == .localFolder {
+            return (removing.unsynced ? "这个笔记本还有没同步的修改，移除后它们仍在文件夹里，只是记特不再记录。建议先点同步。\n\n" : "")
+                + "「\(path)」和里面的所有文件会原样留在原处，App 不会删除任何东西。它不关联云端账号。"
+        }
         if removing.notebook.folderChosen {
             return (removing.unsynced
                 ? "这个笔记本还有没同步到云端的修改，移除后它们不会再同步，但仍留在文件夹里。建议先点同步。\n\n"
@@ -293,16 +304,23 @@ struct AddNotebookView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("添加笔记本").font(.title2.weight(.semibold))
-            Picker("", selection: $mode) {
-                Text("新建").tag(0)
-                Text("用已有的").tag(1)
+            // Nothing to create or download without an account, and a local folder needs none, so it is
+            // the only choice until an account is connected.
+            if !notebooks.state.accounts.isEmpty {
+                Picker("", selection: $mode) {
+                    Text("新建").tag(0)
+                    Text("用已有的").tag(1)
+                    Text("打开本地文件夹").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .disabled(busy != nil)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .disabled(busy != nil)
 
             if let busy {
                 Waiting(message: busy).frame(height: 240)
+            } else if notebooks.state.accounts.isEmpty || mode == 2 {
+                LocalFolderForm(onOpen: run)
             } else if mode == 0 {
                 CreateNotebookForm(onCreate: run)
             } else {
@@ -331,6 +349,68 @@ struct AddNotebookView: View {
                 self.error = error.localizedDescription.isEmpty ? "出错了，请重试" : error.localizedDescription
             }
         }
+    }
+}
+
+/// Opens a folder the user already works in as a notebook of its own (design.md「用已有的仓库做笔记本」).
+/// The folder stays where it is and keeps its own remote; nothing in it is read into the app or written.
+private struct LocalFolderForm: View {
+    let onOpen: (@escaping (@escaping (String) -> Void) async throws -> Notebook) -> Void
+    @EnvironmentObject private var notebooks: Notebooks
+    @State private var folder: URL?
+    @State private var name = ""
+
+    private var problem: String? {
+        guard let folder else { return nil }
+        return NotebookFolders.existingRepositoryProblem(with: folder, otherNotebooks: notebooks.state.notebooks.map(notebooks.dir))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("选一个你平时已经在用的文件夹。它留在原处，里面的文件不会被改动，同步用的还是它原来的设置。")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .firstTextBaseline) {
+                Text("文件夹").foregroundStyle(.secondary)
+                Text(folder.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "还没有选")
+                    .textSelection(.enabled)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Button(folder == nil ? "选择…" : "更改…", action: choose)
+            }
+            TextField("在 App 里叫什么（可不填）", text: $name).textFieldStyle(.roundedBorder)
+            if let problem { Text(problem).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            Text("移除这个笔记本时，文件夹和里面的所有东西都原样保留。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("打开", action: open)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(folder == nil || problem != nil)
+            }
+        }
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "打开"
+        panel.message = "选一个已经在用的笔记本文件夹。"
+        panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory())
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        folder = url
+        if name.trimmingCharacters(in: .whitespaces).isEmpty { name = url.lastPathComponent }
+    }
+
+    private func open() {
+        guard let folder else { return }
+        let name = name
+        onOpen { _ in try await notebooks.openLocalFolder(folder, name: name) }
     }
 }
 

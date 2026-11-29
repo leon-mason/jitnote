@@ -21,9 +21,45 @@ final class NotebookGit: @unchecked Sendable {
 
     let workTree: URL
 
+    /// Whether commits may also leave the author in the repository's own configuration, so other tools
+    /// working in the folder commit with a name. True for cloud notebooks, whose folder is the app's.
+    /// Never for a folder the user already worked in: its configuration is theirs (design.md「同步规则」).
+    var writesIdentity = true
+
     init(workTree: URL) {
         Git2.initialize()
         self.workTree = workTree
+    }
+
+    /// The name and email to commit with in a notebook that has no account: the folder's own settings
+    /// first, then the settings of this Mac, and nil when neither has both (design.md「同步规则」).
+    /// Reads only; nothing is written into the folder or the Mac's settings.
+    func localAuthor() throws -> Author? {
+        try withRepo { repo in
+            var name: String?, email: String?
+            try? withConfig(repo) { config in
+                name = Self.configString(config, "user.name")
+                email = Self.configString(config, "user.email")
+            }
+            if name == nil || email == nil, let global = Self.openConfig(at: Self.globalConfigPath) {
+                defer { git_config_free(global) }
+                name = name ?? Self.configString(global, "user.name")
+                email = email ?? Self.configString(global, "user.email")
+            }
+            guard let name, !name.isEmpty, let email, !email.isEmpty else { return nil }
+            return Author(name: name, email: email)
+        }
+    }
+
+    /// This Mac's version settings, read only for a local folder's commit name and email. A variable so
+    /// tests can point it at a temporary file instead of the account's own.
+    static var globalConfigPath = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".gitconfig")
+
+    private static func openConfig(at url: URL) -> OpaquePointer? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        var config: OpaquePointer?
+        guard git_config_open_ondisk(&config, url.path) == 0 else { return nil }
+        return config
     }
 
     /// The address of the cloud repository this folder was downloaded from; nil when the folder is not a
@@ -46,7 +82,9 @@ final class NotebookGit: @unchecked Sendable {
         try withRepo { repo in
             if try !isClean(repo) { return true }
             guard let head = headId(repo) else { return false }
-            guard let remote = refId(repo, Self.remoteRef(try branchName(repo))) else { return true }
+            // A folder with no remote has nothing to be behind, so only uncommitted changes count.
+            guard let branch = try? branchName(repo), let target = try remoteTarget(repo, branch: branch) else { return false }
+            guard let remote = refId(repo, Self.remoteRef(target)) else { return true }
             return !isAncestor(repo, head, of: remote)
         }
     }
@@ -103,34 +141,41 @@ final class NotebookGit: @unchecked Sendable {
         try applyIdentity(repo, author)
         // Records of earlier versions, which kept the newer side and let people switch afterwards. Unused now.
         try? FileManager.default.removeItem(at: legacyConflictFile)
-        _ = try commitAllInternal(repo, author: author, device: device, message: nil)
+        let committed = try commitAllInternal(repo, author: author, device: device, message: nil)
         let branch = try branchName(repo)
+        // The folder has no remote, or the branch has no upstream and no `origin`: saving the version above
+        // is the whole job, and there is nothing to fetch from or upload to.
+        guard let target = try remoteTarget(repo, branch: branch) else {
+            return SyncResult(pulled: false, pushed: false, committed: committed, resolved: 0, pending: [])
+        }
         var pulled = false
         var resolved = 0
         for _ in 0..<Self.maxAttempts {
-            try fetch(repo, credentials: credentials)
-            let remote = refId(repo, Self.remoteRef(branch))
+            try fetch(repo, target: target, credentials: credentials)
+            let remote = refId(repo, Self.remoteRef(target))
             if let remote {
                 let merge = try mergeRemote(repo, theirs: remote, branch: branch, author: author, device: device, choices: choices)
                 // Stop before touching anything: the working tree is left as it was while the user decides.
-                if !merge.pending.isEmpty { return SyncResult(pulled: pulled, pushed: false, resolved: resolved, pending: merge.pending) }
+                if !merge.pending.isEmpty {
+                    return SyncResult(pulled: pulled, pushed: false, committed: committed, resolved: resolved, pending: merge.pending)
+                }
                 pulled = pulled || merge.changed
                 resolved += merge.resolved
             }
             guard let local = headId(repo), local != remote else {
-                return SyncResult(pulled: pulled, pushed: false, resolved: resolved, pending: [])
+                return SyncResult(pulled: pulled, pushed: false, committed: committed, resolved: resolved, pending: [])
             }
-            if try push(repo, branch: branch, credentials: credentials) {
-                try ensureUpstream(repo, branch: branch)
-                return SyncResult(pulled: pulled, pushed: true, resolved: resolved, pending: [])
+            if try push(repo, branch: branch, to: target, credentials: credentials) {
+                try ensureUpstream(repo, branch: branch, target: target)
+                return SyncResult(pulled: pulled, pushed: true, committed: committed, resolved: resolved, pending: [])
             }
             // Someone pushed between our fetch and push: fetch and merge again.
         }
         throw SyncError(.rejected, "云端在同步期间不断变化，请稍后再试")
     }
 
-    private func fetch(_ repo: OpaquePointer, credentials: Credentials?) throws {
-        let remote = try lookupRemote(repo)
+    private func fetch(_ repo: OpaquePointer, target: RemoteTarget, credentials: Credentials?) throws {
+        let remote = try lookupRemote(repo, target.name)
         defer { git_remote_free(remote) }
         let context = TransferContext(credentials: credentials)
         var options = git_fetch_options()
@@ -285,16 +330,17 @@ final class NotebookGit: @unchecked Sendable {
         return stages.count
     }
 
-    private func push(_ repo: OpaquePointer, branch: String, credentials: Credentials?) throws -> Bool {
-        let remote = try lookupRemote(repo)
+    private func push(_ repo: OpaquePointer, branch: String, to target: RemoteTarget, credentials: Credentials?) throws -> Bool {
+        let remote = try lookupRemote(repo, target.name)
         defer { git_remote_free(remote) }
         let context = TransferContext(credentials: credentials)
         var options = git_push_options()
         try Git2.check(git_push_options_init(&options, UInt32(GIT_PUSH_OPTIONS_VERSION)))
         context.install(&options.callbacks)
         let ref = "refs/heads/\(branch)"
+        let spec = "\(ref):refs/heads/\(target.branch)"
         let code = withExtendedLifetime(context) {
-            Git2.withStrArray(["\(ref):\(ref)"]) { git_remote_push(remote, &$0, &options) }
+            Git2.withStrArray([spec]) { git_remote_push(remote, &$0, &options) }
         }
         if code == GIT_ENONFASTFORWARD.rawValue { return false }
         try Git2.check(code)
@@ -517,10 +563,42 @@ final class NotebookGit: @unchecked Sendable {
         return String(cString: target).replacingOccurrences(of: "refs/heads/", with: "")
     }
 
-    private func lookupRemote(_ repo: OpaquePointer) throws -> OpaquePointer {
+    /// Where a sync goes: the remote, and the branch it carries there. The branch may differ in name.
+    struct RemoteTarget: Equatable {
+        let name: String
+        let branch: String
+    }
+
+    /// Which remote a sync uses (design.md「用已有的仓库做笔记本」): the upstream the branch is set to
+    /// follow; failing that `origin`; a folder with neither has nothing to sync with.
+    private func remoteTarget(_ repo: OpaquePointer, branch: String) throws -> RemoteTarget? {
+        if let upstream = configuredUpstream(repo, branch: branch) { return upstream }
+        return remoteExists(repo, Self.remoteName) ? RemoteTarget(name: Self.remoteName, branch: branch) : nil
+    }
+
+    private func configuredUpstream(_ repo: OpaquePointer, branch: String) -> RemoteTarget? {
+        var remote: String?, merge: String?
+        try? withConfig(repo) { config in
+            remote = Self.configString(config, "branch.\(branch).remote")
+            merge = Self.configString(config, "branch.\(branch).merge")
+        }
+        // "." means the branch tracks another local branch; it has no remote to sync with.
+        guard let remote, remote != ".", remoteExists(repo, remote) else { return nil }
+        let name = merge.map { $0.replacingOccurrences(of: "refs/heads/", with: "") } ?? branch
+        return RemoteTarget(name: remote, branch: name.isEmpty ? branch : name)
+    }
+
+    private func lookupRemote(_ repo: OpaquePointer, _ name: String) throws -> OpaquePointer {
         var remote: OpaquePointer?
-        try Git2.check(git_remote_lookup(&remote, repo, Self.remoteName))
+        try Git2.check(git_remote_lookup(&remote, repo, name))
         return remote!
+    }
+
+    private func remoteExists(_ repo: OpaquePointer, _ name: String) -> Bool {
+        var remote: OpaquePointer?
+        guard git_remote_lookup(&remote, repo, name) == 0 else { return false }
+        git_remote_free(remote)
+        return true
     }
 
     private func isAncestor(_ repo: OpaquePointer, _ ancestor: git_oid, of descendant: git_oid) -> Bool {
@@ -658,7 +736,9 @@ final class NotebookGit: @unchecked Sendable {
 
     /// Gives other tools working in this notebook a name to commit with, but never replaces one the
     /// user (or an earlier setup) already chose. This app's own commits name their author explicitly.
+    /// Does nothing for a folder that was already the user's: its configuration is not ours to write.
     private func applyIdentity(_ repo: OpaquePointer, _ author: Author) throws {
+        guard writesIdentity else { return }
         try withConfig(repo) { config in
             if Self.configString(config, "user.name") == nil {
                 try Git2.check(git_config_set_string(config, "user.name", author.name))
@@ -669,11 +749,11 @@ final class NotebookGit: @unchecked Sendable {
         }
     }
 
-    private func ensureUpstream(_ repo: OpaquePointer, branch: String) throws {
+    private func ensureUpstream(_ repo: OpaquePointer, branch: String, target: RemoteTarget) throws {
         try withConfig(repo) { config in
             if Self.configString(config, "branch.\(branch).remote") != nil { return }
-            try Git2.check(git_config_set_string(config, "branch.\(branch).remote", Self.remoteName))
-            try Git2.check(git_config_set_string(config, "branch.\(branch).merge", "refs/heads/\(branch)"))
+            try Git2.check(git_config_set_string(config, "branch.\(branch).remote", target.name))
+            try Git2.check(git_config_set_string(config, "branch.\(branch).merge", "refs/heads/\(target.branch)"))
         }
     }
 
@@ -751,7 +831,7 @@ final class NotebookGit: @unchecked Sendable {
         }
     }
 
-    private static func remoteRef(_ branch: String) -> String { "refs/remotes/\(remoteName)/\(branch)" }
+    private static func remoteRef(_ target: RemoteTarget) -> String { "refs/remotes/\(target.name)/\(target.branch)" }
 
     static func commitMessage(_ summary: String, device: String) -> String { "\(summary)\n\n来自 记特 · \(device)" }
 

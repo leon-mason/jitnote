@@ -35,6 +35,8 @@ struct SyncResult {
     let pulled: Bool
     /// Local commits were uploaded.
     let pushed: Bool
+    /// This sync saved a new version of local changes.
+    let committed: Bool
     /// Files that were both changed and settled with the user's choices during this sync.
     let resolved: Int
     /// Conflicts that need a choice. When there are any, nothing was merged or uploaded: ask the user,
