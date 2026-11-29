@@ -8,6 +8,8 @@ import WebKit
 ///   snapshot <path-prefix>   every visible window → <prefix>-<n>.png
 ///   account <login> <password>   connects an "other" account (real code path, token in Keychain)
 ///   import <url> [folder]    downloads a notebook with the first account (real code path), into [folder] or the default place
+///   openfolder <folder>      opens a folder the user already works in as a notebook (real code path)
+///   probe <url>              connects to a remote and counts its references, read-only (SSH key check)
 ///   relocate <name> <folder>  points a notebook whose folder is gone at the folder it was moved to (real code path)
 ///   redownload <name>         downloads a notebook whose folder is gone into its old place (real code path)
 ///   remove <name>             removes the notebook of that name from this Mac (real code path: the folder goes unless it was chosen)
@@ -32,6 +34,19 @@ extension Notification.Name {
 }
 
 enum DebugHooks {
+    /// Debug-only results on disk, for checks run from a shell that cannot read the unified log.
+    static func append(_ path: String, _ text: String) {
+        let url = URL(fileURLWithPath: path)
+        let data = text.data(using: .utf8) ?? Data()
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: url)
+        }
+    }
+
     static func install() {
         DistributedNotificationCenter.default().addObserver(forName: .init("Jitnote.debug"), object: nil, queue: .main) { note in
             guard let command = note.object as? String else { return }
@@ -56,6 +71,30 @@ enum DebugHooks {
                     NSLog("debug import: \(notebooks.dir(notebook).path) chosen=\(notebook.folderChosen)")
                 } catch {
                     NSLog("import failed: \(error)")
+                }
+            }
+        } else if words.first == "probe", words.count == 2 {
+            let url = words[1]
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result: String
+                do {
+                    result = "\(try NotebookGit.probe(url: url)) refs"
+                } catch {
+                    // The wording a sync would use, SSH specifics included.
+                    result = "failed: \((NotebookGit.classifySSH(error, url: url) ?? NotebookGit.classify(error)).message)"
+                }
+                NSLog("debug probe \(url): \(result)")
+                // Also on disk: the unified log cannot be read from a sandboxed shell.
+                DebugHooks.append("/tmp/jitnote-probe.txt", "\(url) -> \(result)\n")
+            }
+        } else if words.first == "openfolder", words.count == 2 {
+            Task {
+                do {
+                    let notebook = try await notebooks.openLocalFolder(URL(fileURLWithPath: words[1], isDirectory: true))
+                    notebooks.setCurrent(notebook.id)
+                    NSLog("debug openfolder: \(notebooks.dir(notebook).path) kind=\(notebook.kind.rawValue) remote=\(notebook.remoteUrl ?? "-")")
+                } catch {
+                    NSLog("debug openfolder failed: \(error.localizedDescription)")
                 }
             }
         } else if words.first == "relocate", words.count == 3, let notebook = notebooks.state.notebooks.first(where: { $0.name == words[1] }) {

@@ -44,6 +44,30 @@ enum NotebookFolders {
         return nil
     }
 
+    /// Why [folder], which the user already works in, cannot become a notebook of its own, or nil when it can.
+    /// Unlike `problem(with:)` the folder is expected to have content: it is the user's own working copy,
+    /// and opening it reads nothing and writes nothing. Both nesting directions are refused — a notebook's
+    /// file tree must never show another notebook.
+    static func existingRepositoryProblem(with folder: URL, otherNotebooks: [URL] = []) -> String? {
+        var isFolder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isFolder), isFolder.boolValue else {
+            return "找不到这个文件夹。"
+        }
+        var isGitFolder: ObjCBool = false
+        let git = folder.appendingPathComponent(".git")
+        guard FileManager.default.fileExists(atPath: git.path, isDirectory: &isGitFolder) else {
+            return "这个文件夹里没有版本记录，记特打不开它。想新建笔记本请用「新建」，想下载云端的请用「用已有的」。"
+        }
+        // A worktree or submodule keeps its `.git` as a file pointing elsewhere; the rest of the app
+        // treats such a folder as gone, so it cannot be opened either.
+        guard isGitFolder.boolValue else { return "这个文件夹是别处的一个副本，记特现在打不开这样的文件夹。" }
+        let path = canonical(folder)
+        for other in otherNotebooks.map(canonical) where path == other || path.hasPrefix(other + "/") || other.hasPrefix(path + "/") {
+            return "这个文件夹和另一个笔记本重叠（一个在另一个里面），不能同时打开。"
+        }
+        return nil
+    }
+
     /// Whether the folder of a notebook cannot be used: it was moved or deleted, or the drive it is on is not
     /// plugged in. A folder that exists but has no `.git` (emptied, or made again by a mount point) counts too.
     static func isMissing(_ folder: URL) -> Bool {
@@ -52,13 +76,18 @@ enum NotebookFolders {
         return !FileManager.default.fileExists(atPath: folder.appendingPathComponent(".git").path)
     }
 
-    /// Why [folder] cannot take over as the folder of a notebook whose cloud repository is [expectedRemote], or
-    /// nil when it can. [originUrl] is what the folder says it was downloaded from. This is how a notebook
-    /// whose folder was moved is pointed at it again, so it must be that notebook and nothing else; whatever
-    /// was not synced is in it and stays.
-    static func relocationProblem(folder: URL, originUrl: String?, expectedRemote: String, otherNotebooks: [URL]) -> String? {
+    /// Why [folder] cannot take over as the folder of a notebook whose remote is [expectedRemote], or nil
+    /// when it can. [originUrl] is what the folder says it was downloaded from. This is how a notebook whose
+    /// folder was moved is pointed at it again, so it must be that notebook and nothing else; whatever was
+    /// not synced is in it and stays. A notebook with no remote of its own (`expectedRemote` nil) can only
+    /// be recognised by the folder having no remote either.
+    static func relocationProblem(folder: URL, originUrl: String?, expectedRemote: String?, otherNotebooks: [URL]) -> String? {
         guard !isMissing(folder) else { return "这个文件夹里没有笔记本。" }
-        guard let originUrl, RepoUrls.key(of: originUrl) == RepoUrls.key(of: expectedRemote) else {
+        if let expectedRemote {
+            guard let originUrl, RepoUrls.key(of: originUrl) == RepoUrls.key(of: expectedRemote) else {
+                return "这个文件夹里是另一个笔记本，不是这一个。"
+            }
+        } else if originUrl != nil {
             return "这个文件夹里是另一个笔记本，不是这一个。"
         }
         let path = canonical(folder)

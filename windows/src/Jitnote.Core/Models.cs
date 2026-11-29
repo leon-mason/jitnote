@@ -34,12 +34,26 @@ public sealed class Account
     public override string ToString() => Provider.Label() + " · " + Login;
 }
 
+/// <summary>
+/// Where a notebook comes from. CLOUD is one of the accounts' repositories; LOCAL_FOLDER is a folder the
+/// user already works in, which belongs to no account and is uploaded with whatever it is already set up with.
+/// </summary>
+public enum NotebookKind
+{
+    CLOUD,
+    LOCAL_FOLDER,
+}
+
 public sealed class Notebook
 {
     public string Id { get; set; } = "";
     public string Name { get; set; } = "";
-    public string AccountId { get; set; } = "";
-    public string RemoteUrl { get; set; } = "";
+    /// <summary>CLOUD for every notebook saved before local folders existed, so old state reads as it always did.</summary>
+    public NotebookKind Kind { get; set; } = NotebookKind.CLOUD;
+    /// <summary>Null for a local folder: it belongs to no account.</summary>
+    public string? AccountId { get; set; }
+    /// <summary>What the folder says it came from. Null when it has no remote, which is allowed.</summary>
+    public string? RemoteUrl { get; set; }
     public string Dir { get; set; } = "";
     public long CreatedAt { get; set; }
     public long? LastSyncAt { get; set; }
@@ -49,7 +63,8 @@ public sealed class Notebook
     /// <summary>The user picked this place. Removing the notebook then leaves the folder alone.</summary>
     public bool FolderChosen { get; set; }
 
-    public override string ToString() => Name;
+    /// <summary>How the notebook appears in the list: a folder on this computer says so, since no account does.</summary>
+    public override string ToString() => Kind == NotebookKind.LOCAL_FOLDER ? Name + "（本地文件夹）" : Name;
 }
 
 public enum NoteSort

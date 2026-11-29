@@ -40,7 +40,25 @@ public sealed class PendingConflict : IEquatable<PendingConflict>
     static bool Same(byte[]? a, byte[]? b) => a == null ? b == null : b != null && a.AsSpan().SequenceEqual(b);
 }
 
-public sealed record SyncResult(bool Pulled, bool Pushed, int Resolved, IReadOnlyList<PendingConflict> Pending);
+/// <summary>Which remote a sync uses, and the branch it names there.</summary>
+public sealed record RemoteTarget(string Name, string Branch);
+
+/// <summary>
+/// Whose credential may be used when a remote says no. A notebook tied to an account uses the token
+/// the user connected; a folder the user already worked in has no token, so it borrows whatever this
+/// computer already has for its own address.
+/// </summary>
+public enum RemoteAuthentication
+{
+    Account,
+    ThisComputer,
+}
+
+/// <summary>
+/// <paramref name="Committed"/> is true when a sync recorded this computer's changes as a version;
+/// <paramref name="Pushed"/> stays false when the folder has no remote, where a sync ends at the version.
+/// </summary>
+public sealed record SyncResult(bool Pulled, bool Pushed, int Resolved, IReadOnlyList<PendingConflict> Pending, bool Committed);
 
 public sealed record Version(string Commit, long Time, string Message, string Author);
 

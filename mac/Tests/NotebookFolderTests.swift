@@ -101,6 +101,70 @@ enum NotebookFolderTests {
             try expectEqual(again, chosen)
         },
 
+        TestCase("aWorkingCopyWithContentMayBeOpenedAsANotebook") { root in
+            let cloud = try NotebookGitTests.Cloud(root)
+            let working = try cloud.device("mine")
+            try NotebookGitTests.write(working, "note.md", "hello")
+            try expect(NotebookFolders.existingRepositoryProblem(with: working.workTree) == nil)
+            // Emptied out, a folder is no longer a notebook's working copy.
+            let plain = root.appendingPathComponent("plain")
+            try make(plain, files: ["a.md"])
+            try expect(NotebookFolders.existingRepositoryProblem(with: plain)?.contains("没有版本记录") == true)
+            try expect(NotebookFolders.existingRepositoryProblem(with: root.appendingPathComponent("gone")) != nil)
+        },
+
+        TestCase("aCopiedFolderIsRefusedBecauseItsVersionsAreElsewhere") { root in
+            let cloud = try NotebookGitTests.Cloud(root)
+            let working = try cloud.device("mine")
+            // A worktree or submodule keeps `.git` as a file pointing at the real repository.
+            try FileManager.default.removeItem(at: working.workTree.appendingPathComponent(".git"))
+            try "gitdir: /elsewhere/.git/worktrees/mine\n".write(
+                to: working.workTree.appendingPathComponent(".git"), atomically: true, encoding: .utf8)
+            try expect(NotebookFolders.existingRepositoryProblem(with: working.workTree)?.contains("副本") == true)
+        },
+
+        TestCase("notebooksMayNotBeOpenedInsideEachOther") { root in
+            let outer = try NotebookGitTests.workingCopy(root.appendingPathComponent("outer"))
+            let inner = try NotebookGitTests.workingCopy(outer.workTree.appendingPathComponent("inner"))
+            // The folder is inside another notebook.
+            try expect(NotebookFolders.existingRepositoryProblem(
+                with: inner.workTree, otherNotebooks: [outer.workTree])?.contains("重叠") == true)
+            // The folder contains another notebook.
+            try expect(NotebookFolders.existingRepositoryProblem(
+                with: outer.workTree, otherNotebooks: [inner.workTree])?.contains("重叠") == true)
+            // Unrelated folders are fine.
+            try expect(NotebookFolders.existingRepositoryProblem(
+                with: outer.workTree, otherNotebooks: [root.appendingPathComponent("somewhere-else")]) == nil)
+        },
+
+        TestCase("aNotebookRemembersWhereItCameFrom") { _ in
+            let cloud = """
+            {"id":"n1","name":"云端","accountId":"a","remoteUrl":"https://x/y.git","dir":"n1","createdAt":5}
+            """
+            let decoded = try JSONDecoder().decode(Notebook.self, from: Data(cloud.utf8))
+            try expect(decoded.kind == .cloud, "a record without a kind is a cloud notebook")
+            try expectEqual(decoded.accountId, "a")
+
+            let local = Notebook(id: "n2", name: "本地", kind: .localFolder, accountId: nil, remoteUrl: nil,
+                                 dir: "n2", createdAt: 6, folderPath: "/Users/someone/Notes", folderChosen: true)
+            let again = try JSONDecoder().decode(Notebook.self, from: try JSONEncoder().encode(local))
+            try expectEqual(again, local)
+            try expectEqual(again.remoteUrl, nil)
+        },
+
+        TestCase("aNotebookWithNoRemoteIsFoundAgainInAFolderWithNoRemote") { root in
+            let mine = try NotebookGitTests.workingCopy(root.appendingPathComponent("mine"))
+            try NotebookGitTests.write(mine, "note.md", "hello")
+            try expect(NotebookFolders.relocationProblem(
+                folder: mine.workTree, originUrl: try mine.originUrl(), expectedRemote: nil, otherNotebooks: []) == nil)
+
+            // A folder that belongs to a cloud notebook is a different notebook.
+            let cloud = try NotebookGitTests.Cloud(root)
+            let cloned = try cloud.device("cloned")
+            try expect(NotebookFolders.relocationProblem(
+                folder: cloned.workTree, originUrl: try cloned.originUrl(), expectedRemote: nil, otherNotebooks: [])?.contains("另一个笔记本") == true)
+        },
+
         TestCase("aFolderIsMissingWhenItIsGoneOrNoLongerANotebook") { root in
             try expect(NotebookFolders.isMissing(root.appendingPathComponent("never-there")))
             let empty = root.appendingPathComponent("empty")

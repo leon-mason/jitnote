@@ -95,7 +95,8 @@ struct Waiting: View {
     }
 }
 
-/// Sync status shown under a notebook: "已同步 · 今天 14:05", errors in red.
+/// Sync status shown under a notebook: "已同步 · 今天 14:05", errors in red. A local folder talks about
+/// saved versions rather than the cloud, which it may not have at all.
 struct SyncStatusLine: View {
     let notebook: Notebook
     let syncing: Bool
@@ -103,12 +104,16 @@ struct SyncStatusLine: View {
     var unsynced = false
 
     var body: some View {
+        let local = notebook.kind == .localFolder
         let (icon, text, isError): (String, String, Bool) = {
             if syncing { return ("arrow.triangle.2.circlepath", "正在同步…", false) }
             if let error = notebook.lastSyncError { return ("exclamationmark.icloud", "同步没有成功：\(error)", true) }
-            if unsynced { return ("icloud.and.arrow.up", "有未同步的修改", false) }
-            if let at = notebook.lastSyncAt { return ("checkmark.icloud", "已同步 · \(friendlyTime(at))", false) }
-            return ("icloud.slash", "还没有同步过", false)
+            if unsynced { return ("icloud.and.arrow.up", local ? "有还没保存的修改" : "有未同步的修改", false) }
+            if let at = notebook.lastSyncAt {
+                return local ? ("checkmark.circle", "已保存 · \(friendlyTime(at))", false)
+                             : ("checkmark.icloud", "已同步 · \(friendlyTime(at))", false)
+            }
+            return local ? ("circle", "还没有保存过", false) : ("icloud.slash", "还没有同步过", false)
         }()
         Label(text, systemImage: icon)
             .font(.caption)

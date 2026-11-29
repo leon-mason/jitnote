@@ -87,6 +87,16 @@ enum NotebookGitTests {
         }
     }
 
+    /// An ordinary working copy the user might already have, with nothing set up for the app.
+    static func workingCopy(_ folder: URL) throws -> NotebookGit {
+        Git2.initialize()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var repo: OpaquePointer?
+        try Git2.check(git_repository_init(&repo, folder.path, 0))
+        git_repository_free(repo)
+        return NotebookGit(workTree: folder)
+    }
+
     static func withRepo<T>(_ git: NotebookGit, _ body: (OpaquePointer) throws -> T) throws -> T {
         var repo: OpaquePointer?
         try Git2.check(git_repository_open(&repo, git.workTree.path))
@@ -657,6 +667,188 @@ enum NotebookGitTests {
             try expect(FileManager.default.fileExists(atPath: "/etc/ssl/cert.pem"))
             // Fails if the TLS library behind libgit2 stops accepting a certificate file.
             try expectEqual(gn_use_system_certificates(), 0)
+        },
+
+        // MARK: - A folder that was already the user's (design.md「用已有的仓库做笔记本」)
+
+        TestCase("aFolderWithNoRemoteSavesAVersionAndUploadsNothing") { root in
+            let git = try workingCopy(root.appendingPathComponent("mine"))
+            git.writesIdentity = false
+            try setConfig(git, "user.name", "Someone")
+            try setConfig(git, "user.email", "someone@example.com")
+            try write(git, "note.md", "hello")
+
+            let result = try sync(git)
+            try expect(result.committed, "the change is saved as a version")
+            try expect(!result.pushed && !result.pulled, "there is nothing to upload")
+            try expect(!FileManager.default.fileExists(atPath: git.workTree.appendingPathComponent(".git/refs/remotes").path),
+                       "no remote-tracking refs are invented")
+            try expect(!(try git.hasUnsyncedWork()), "a saved version is not \"unsynced\"")
+
+            let again = try sync(git)
+            try expect(!again.committed, "nothing changed, nothing saved")
+        },
+
+        TestCase("anUncommittedChangeIsUnsyncedEvenWithoutARemote") { root in
+            let git = try workingCopy(root.appendingPathComponent("mine"))
+            git.writesIdentity = false
+            try setConfig(git, "user.name", "Someone")
+            try setConfig(git, "user.email", "someone@example.com")
+            try write(git, "note.md", "hello")
+            try expect(try git.hasUnsyncedWork())
+            try sync(git)
+            try expect(!(try git.hasUnsyncedWork()))
+            try write(git, "note.md", "hello again")
+            try expect(try git.hasUnsyncedWork())
+        },
+
+        TestCase("aBranchWithAnUpstreamSyncsWithThatRemoteRatherThanOrigin") { root in
+            let origin = try Cloud(root.appendingPathComponent("a"))
+            let upstream = try Cloud(root.appendingPathComponent("b"))
+            let device = try origin.device("device")
+            try withRepo(device) { repo in
+                var remote: OpaquePointer?
+                try Git2.check(git_remote_create(&remote, repo, "upstream", upstream.url))
+                git_remote_free(remote)
+            }
+            try setConfig(device, "branch.main.remote", "upstream")
+            try setConfig(device, "branch.main.merge", "refs/heads/main")
+
+            try write(device, "note.md", "from the device")
+            let result = try sync(device)
+            try expect(result.pushed)
+            try expect(try upstream.device("check-upstream").history("note.md").isEmpty == false, "the version reached the upstream")
+            try expect(try origin.device("check-origin").history("note.md").isEmpty, "origin was left alone")
+        },
+
+        TestCase("theCommitNameComesFromTheFolderThenFromThisMac") { root in
+            let saved = NotebookGit.globalConfigPath
+            defer { NotebookGit.globalConfigPath = saved }
+
+            let git = try workingCopy(root.appendingPathComponent("mine"))
+            NotebookGit.globalConfigPath = root.appendingPathComponent("no-such-file")
+            try expect(git.localAuthor() == nil, "nowhere to take a name from")
+
+            try setConfig(git, "user.name", "Folder Name")
+            try expect(git.localAuthor() == nil, "a name without an email is not enough")
+            try setConfig(git, "user.email", "folder@example.com")
+            try expectEqual(git.localAuthor(), Author(name: "Folder Name", email: "folder@example.com"))
+
+            // A folder that was set up elsewhere still gets the machine's name and email.
+            let bare = try workingCopy(root.appendingPathComponent("bare"))
+            let global = root.appendingPathComponent("gitconfig")
+            try "[user]\n\tname = This Mac\n\temail = mac@example.com\n".write(to: global, atomically: true, encoding: .utf8)
+            NotebookGit.globalConfigPath = global
+            try expectEqual(bare.localAuthor(), Author(name: "This Mac", email: "mac@example.com"))
+        },
+
+        TestCase("aWorkingCopyPushesToItsOwnRemoteWithoutBeingConfigured") { root in
+            let cloud = try Cloud(root)
+            let git = try workingCopy(root.appendingPathComponent("mine"))
+            git.writesIdentity = false
+            try setConfig(git, "user.name", "Someone")
+            try setConfig(git, "user.email", "someone@example.com")
+            try withRepo(git) { repo in
+                var remote: OpaquePointer?
+                try Git2.check(git_remote_create(&remote, repo, "origin", cloud.url))
+                git_remote_free(remote)
+            }
+            // libgit2's default branch name may not be the one the cloud starts on.
+            try withRepo(git) { repo in
+                var head: OpaquePointer?
+                try Git2.check(git_reference_lookup(&head, repo, "HEAD"))
+                let target = git_reference_symbolic_target(head).map { String(cString: $0) }
+                git_reference_free(head)
+                if target != "refs/heads/main" { try Git2.check(git_repository_set_head(repo, "refs/heads/main")) }
+            }
+            let before = try String(contentsOf: git.workTree.appendingPathComponent(".git/config"), encoding: .utf8)
+
+            try write(git, "note.md", "from the folder")
+            let result = try git.sync(credentials: nil, authentication: .thisMac, author: author, device: "mac")
+            try expect(result.committed && result.pushed)
+            try expect(!(try git.hasUnsyncedWork()))
+            // The version is in the cloud.
+            let check = try cloud.device("check")
+            try expectEqual(try check.history("note.md").count, 1)
+            // Nothing was added to the folder's own settings: no name, no upstream.
+            try expectEqual(try String(contentsOf: git.workTree.appendingPathComponent(".git/config"), encoding: .utf8), before)
+        },
+
+        TestCase("asksTheSystemGitForItsStoredCredential") { root in
+            try expectEqual(SystemGit.query(for: "https://gitee.com/u/r.git"),
+                           "protocol=https\nhost=gitee.com\npath=u/r.git\n\n")
+            try expectEqual(SystemGit.query(for: "https://someone@gitee.com:8443/u/r.git"),
+                           "protocol=https\nhost=gitee.com:8443\nusername=someone\npath=u/r.git\n\n")
+            try expect(SystemGit.query(for: "git@gitee.com:u/r.git") == nil, "an SSH address is not asked about")
+            let parsed = SystemGit.parse("username=a\npassword=b\n")
+            try expectEqual(parsed?.username, "a")
+            try expectEqual(parsed?.password, "b")
+            try expect(SystemGit.parse("username=a\npassword=\n") == nil)
+
+            // The same ask the app makes, against a Git that stores credentials in a file.
+            guard SystemGit.executable() != nil else { return }
+            let home = root.appendingPathComponent("home")
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            let store = root.appendingPathComponent("creds")
+            try "https://someone:secret@example.com\n".write(to: store, atomically: true, encoding: .utf8)
+            try "[credential]\n\thelper = store --file=\(store.path)\n".write(
+                to: home.appendingPathComponent(".gitconfig"), atomically: true, encoding: .utf8)
+            let environment = ["HOME": home.path, "GIT_CONFIG_NOSYSTEM": "1"]
+            guard case .credentials(let found) = SystemGit.credentials(for: "https://example.com/notes.git", environment: environment) else {
+                throw TestFailure(description: "nothing came back from the system Git")
+            }
+            try expectEqual(found.username, "someone")
+            try expectEqual(found.password, "secret")
+            // Another host has nothing stored: the app must hear "no", not a hang.
+            guard case .none = SystemGit.credentials(for: "https://example.org/notes.git", environment: environment) else {
+                throw TestFailure(description: "a credential appeared for a host that has none")
+            }
+        },
+
+        TestCase("sshAddressesAreToldApartFromTheOthers") { _ in
+            try expect(TransferContext.isSSH("git@gitee.com:shitoupapa/skills.git"))
+            try expect(TransferContext.isSSH("ssh://git@gitee.com/shitoupapa/skills.git"))
+            try expect(!TransferContext.isSSH("https://gitee.com/shitoupapa/skills.git"))
+            try expect(!TransferContext.isSSH("file:///tmp/x.git"))
+            try expect(!TransferContext.isSSH("/tmp/x.git"))
+            try expectEqual(NotebookGit.host(of: "git@gitee.com:shitoupapa/skills.git"), "gitee.com")
+            try expectEqual(NotebookGit.host(of: "ssh://git@github.com:22/leon-mason/jitnote.git"), "github.com")
+        },
+
+        TestCase("aRefusedSshLoginSaysWhatToDo") { _ in
+            let url = "git@gitee.com:shitoupapa/skills.git"
+            let unknownHost = NotebookGit.classifySSH(GitError(code: GIT_ECERTIFICATE.rawValue, message: "invalid or unknown remote ssh hostkey"), url: url)
+            try expectEqual(unknownHost?.kind, .network)
+            try expect(unknownHost?.message.contains("还没连过「gitee.com」") == true, unknownHost?.message ?? "")
+            let noKey = NotebookGit.classifySSH(GitError(code: GIT_EAUTH.rawValue, message: "no error"), url: url)
+            try expectEqual(noKey?.kind, .auth)
+            try expect(noKey?.message.contains("终端") == true, noKey?.message ?? "")
+            // Errors from anywhere else keep the ordinary wording.
+            try expect(NotebookGit.classifySSH(GitError(code: GIT_ENOTFOUND.rawValue, message: "x"), url: url) == nil)
+            try expect(NotebookGit.classifySSH(GitError(code: GIT_EAUTH.rawValue, message: "x"), url: nil) == nil)
+        },
+
+        TestCase("openingAWorkingCopyChangesNoneOfItsFilesOrSettings") { root in
+            let folder = root.appendingPathComponent("mine")
+            let git = try workingCopy(folder)
+            try setConfig(git, "user.name", "Someone")
+            try setConfig(git, "user.email", "someone@example.com")
+            try write(git, "note.md", "hello")
+            try sync(git)
+            try withRepo(git) { repo in
+                var remote: OpaquePointer?
+                try Git2.check(git_remote_create(&remote, repo, "origin", "https://example.com/mine.git"))
+                git_remote_free(remote)
+            }
+
+            let config = try String(contentsOf: folder.appendingPathComponent(".git/config"), encoding: .utf8)
+            let note = try String(contentsOf: folder.appendingPathComponent("note.md"), encoding: .utf8)
+            let opened = NotebookGit(workTree: folder)
+            try expectEqual(try opened.originUrl(), "https://example.com/mine.git")
+            _ = try opened.localAuthor()
+            _ = try opened.hasUnsyncedWork()
+            try expectEqual(try String(contentsOf: folder.appendingPathComponent(".git/config"), encoding: .utf8), config)
+            try expectEqual(try String(contentsOf: folder.appendingPathComponent("note.md"), encoding: .utf8), note)
         },
     ]
 }
