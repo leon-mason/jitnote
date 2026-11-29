@@ -774,6 +774,37 @@ enum NotebookGitTests {
             try expectEqual(try String(contentsOf: git.workTree.appendingPathComponent(".git/config"), encoding: .utf8), before)
         },
 
+        TestCase("asksTheSystemGitForItsStoredCredential") { root in
+            try expectEqual(SystemGit.query(for: "https://gitee.com/u/r.git"),
+                           "protocol=https\nhost=gitee.com\npath=u/r.git\n\n")
+            try expectEqual(SystemGit.query(for: "https://someone@gitee.com:8443/u/r.git"),
+                           "protocol=https\nhost=gitee.com:8443\nusername=someone\npath=u/r.git\n\n")
+            try expect(SystemGit.query(for: "git@gitee.com:u/r.git") == nil, "an SSH address is not asked about")
+            let parsed = SystemGit.parse("username=a\npassword=b\n")
+            try expectEqual(parsed?.username, "a")
+            try expectEqual(parsed?.password, "b")
+            try expect(SystemGit.parse("username=a\npassword=\n") == nil)
+
+            // The same ask the app makes, against a Git that stores credentials in a file.
+            guard SystemGit.executable() != nil else { return }
+            let home = root.appendingPathComponent("home")
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            let store = root.appendingPathComponent("creds")
+            try "https://someone:secret@example.com\n".write(to: store, atomically: true, encoding: .utf8)
+            try "[credential]\n\thelper = store --file=\(store.path)\n".write(
+                to: home.appendingPathComponent(".gitconfig"), atomically: true, encoding: .utf8)
+            let environment = ["HOME": home.path, "GIT_CONFIG_NOSYSTEM": "1"]
+            guard case .credentials(let found) = SystemGit.credentials(for: "https://example.com/notes.git", environment: environment) else {
+                throw TestFailure(description: "nothing came back from the system Git")
+            }
+            try expectEqual(found.username, "someone")
+            try expectEqual(found.password, "secret")
+            // Another host has nothing stored: the app must hear "no", not a hang.
+            guard case .none = SystemGit.credentials(for: "https://example.org/notes.git", environment: environment) else {
+                throw TestFailure(description: "a credential appeared for a host that has none")
+            }
+        },
+
         TestCase("sshAddressesAreToldApartFromTheOthers") { _ in
             try expect(TransferContext.isSSH("git@gitee.com:shitoupapa/skills.git"))
             try expect(TransferContext.isSSH("ssh://git@gitee.com/shitoupapa/skills.git"))

@@ -116,22 +116,56 @@ final class NotebookGit: @unchecked Sendable {
             // A remote reached over SSH is the user's own setup, so its refusals need their own words: the
             // account message below would send them to a screen that cannot help.
             if let ssh = Self.classifySSH(error, url: sshRemoteUrl()) { throw ssh }
-            if authentication == .thisMac, (error as? GitError)?.code == GIT_EAUTH.rawValue {
-                throw SyncError(.auth, "连不上这个文件夹的云端：这台电脑上没有它的凭据。请先在平时用的工具里确认它能同步，再回来试。")
-            }
+            if authentication == .thisMac { return try syncAsThisMac(error, author: author, device: device, choices: choices) }
             throw Self.classify(error)
         }
     }
 
-    /// The remote's address when this notebook syncs over SSH; nil when it does not, or has no remote.
-    private func sshRemoteUrl() -> String? {
-        let url = (try? withRepo { repo -> String? in
+    /// A local folder's HTTPS remote: ask the Git this Mac already has for the credential it stored, and
+    /// try once more. The app does not read keychain passwords itself (spike, 2026-11-29).
+    private func syncAsThisMac(_ error: Error, author: Author, device: String, choices: [String: Side]) throws -> SyncResult {
+        guard let url = httpsRemoteUrl() else {
+            throw SyncError(.auth, "连不上这个文件夹的云端：这台电脑上没有它的凭据。请先在平时用的工具里确认它能同步，再回来试。")
+        }
+        guard (error as? GitError)?.code == GIT_EAUTH.rawValue else {
+            // Not a missing credential: the network or the remote itself said no.
+            throw Self.classify(error)
+        }
+        switch SystemGit.credentials(for: url) {
+        case .noGit:
+            throw SyncError(.auth, "这台电脑少了取凭据需要的命令行开发工具，记特没法连上这个文件夹的云端。装好它，或者在平时用的工具里同步，本地修改都已经保存。")
+        case .none:
+            throw SyncError(.auth, "连不上这个文件夹的云端：这台电脑上没有存下它的凭据。请先在平时用的工具里同步一次，再回来试。本地修改都已经保存。")
+        case .credentials(let credentials):
+            do {
+                return try withRepo {
+                    try syncInternal($0, credentials: credentials, author: author, device: device, choices: choices)
+                }
+            } catch let retryError {
+                let failure = Self.classify(retryError)
+                guard failure.kind == .auth else { throw failure }
+                throw SyncError(.auth, "连不上这个文件夹的云端：这台电脑上存下的凭据没有通过。请先在平时用的工具里同步一次，再回来试。本地修改都已经保存。")
+            }
+        }
+    }
+
+    /// The remote's address, when the notebook has one.
+    private func remoteUrl() -> String? {
+        (try? withRepo { repo -> String? in
             guard let branch = try? branchName(repo), let target = try remoteTarget(repo, branch: branch) else { return nil }
             let remote = try lookupRemote(repo, target.name)
             defer { git_remote_free(remote) }
             return git_remote_url(remote).map { String(cString: $0) }
         }) ?? nil
-        guard let url, TransferContext.isSSH(url) else { return nil }
+    }
+
+    private func sshRemoteUrl() -> String? {
+        guard let url = remoteUrl(), TransferContext.isSSH(url) else { return nil }
+        return url
+    }
+
+    private func httpsRemoteUrl() -> String? {
+        guard let url = remoteUrl(), url.lowercased().hasPrefix("https://") else { return nil }
         return url
     }
 
