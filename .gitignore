@@ -1,24 +1,79 @@
-# OS / editors
+# ---------------------------------------------------------------------------
+# Ignore rules for the open-source code repo: Android (Kotlin/Gradle), Mac
+# (Swift + libgit2 via scripts/build-mac.sh), Windows (.NET 8/Avalonia) and
+# the shared web editor (Node/Vite). Build products and local machine state
+# stay out; anything needed to build from a fresh clone stays in.
+# ---------------------------------------------------------------------------
+
+# macOS (Finder, Spotlight, external volumes)
 .DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+.TemporaryItems
+.DocumentRevisions-V100
+.VolumeIcon.icns
+
+# Editors and IDEs
 .idea/
 .vscode/
 *.iml
+*.swp
+*.swo
+*~
 
-# Android / Gradle
+# Local agent/tooling state (never part of the public repo)
+.claude/
+.superpowers/
+
+# Android / Gradle / Kotlin
 .gradle/
 .kotlin/
 build/
 local.properties
-*.keystore
-*.jks
 captures/
 .externalNativeBuild/
 .cxx/
+*.hprof
+lint-results*.html
+lint-results*.xml
+# Signing material must stay on the maintainer's machine only.
+*.keystore
+*.jks
+
+# Mac client (built by scripts/build-mac.sh into mac/build/, covered by build/)
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
+*.dSYM/
+
+# Windows client (the publish zip lives under windows/build/, already ignored as build/)
+.vs/
+windows/**/bin/
+windows/**/obj/
+windows/**/TestResults/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
 
 # Web editor
 node_modules/
+coverage/
+.vite/
 
-# Windows client (the publish zip lives under windows/build/, already ignored as build/)
+# Local worktrees
 .worktrees/
-windows/**/bin/
-windows/**/obj/
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.p12
+*.mobileprovision
+*.provisionprofile

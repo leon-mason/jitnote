@@ -1,1 +1,5 @@
+# Installed dependencies and local build/test output for the shared editor.
+# The Vite build itself is committed to android/app/src/main/assets/editor/.
 node_modules/
+coverage/
+.vite/
