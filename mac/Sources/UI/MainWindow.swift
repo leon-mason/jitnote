@@ -232,10 +232,18 @@ struct NotebookView: View {
             Button("删除", role: .destructive) { delete() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text(deleting?.hasDirectoryPath == true || isDirectory(deleting)
-                ? "文件夹里的所有笔记都会被删除。同步后其他设备上也会删除。\n误删了也不用怕，历史版本里还能找回。"
-                : "同步后其他设备上也会删除。\n误删了也不用怕，历史版本里还能找回。")
+            Text(deleteMessage)
         }
+    }
+
+    /// Deleting reaches the cloud only for a cloud notebook; a local folder is only ever on this Mac.
+    private var deleteMessage: String {
+        let folder = deleting?.hasDirectoryPath == true || isDirectory(deleting)
+        let deleted = folder ? "文件夹里的所有笔记都会被删除。" : ""
+        guard notebook.kind == .localFolder else {
+            return deleted + "同步后其他设备上也会删除。\n误删了也不用怕，历史版本里还能找回。"
+        }
+        return deleted + "同步时这次删除会记进历史版本，误删了还能找回。"
     }
 
     /// What the right pane shows. A reference resolves to its target, so an index or a shortcut never

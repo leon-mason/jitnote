@@ -76,13 +76,18 @@ enum NotebookFolders {
         return !FileManager.default.fileExists(atPath: folder.appendingPathComponent(".git").path)
     }
 
-    /// Why [folder] cannot take over as the folder of a notebook whose cloud repository is [expectedRemote], or
-    /// nil when it can. [originUrl] is what the folder says it was downloaded from. This is how a notebook
-    /// whose folder was moved is pointed at it again, so it must be that notebook and nothing else; whatever
-    /// was not synced is in it and stays.
-    static func relocationProblem(folder: URL, originUrl: String?, expectedRemote: String, otherNotebooks: [URL]) -> String? {
+    /// Why [folder] cannot take over as the folder of a notebook whose remote is [expectedRemote], or nil
+    /// when it can. [originUrl] is what the folder says it was downloaded from. This is how a notebook whose
+    /// folder was moved is pointed at it again, so it must be that notebook and nothing else; whatever was
+    /// not synced is in it and stays. A notebook with no remote of its own (`expectedRemote` nil) can only
+    /// be recognised by the folder having no remote either.
+    static func relocationProblem(folder: URL, originUrl: String?, expectedRemote: String?, otherNotebooks: [URL]) -> String? {
         guard !isMissing(folder) else { return "这个文件夹里没有笔记本。" }
-        guard let originUrl, RepoUrls.key(of: originUrl) == RepoUrls.key(of: expectedRemote) else {
+        if let expectedRemote {
+            guard let originUrl, RepoUrls.key(of: originUrl) == RepoUrls.key(of: expectedRemote) else {
+                return "这个文件夹里是另一个笔记本，不是这一个。"
+            }
+        } else if originUrl != nil {
             return "这个文件夹里是另一个笔记本，不是这一个。"
         }
         let path = canonical(folder)

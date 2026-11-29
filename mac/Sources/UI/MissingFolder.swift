@@ -38,7 +38,9 @@ struct MissingFolderView: View {
                 Text("找不到「\(notebook.name)」的文件夹").font(.title2.weight(.semibold))
                 Text("它原来放在：").foregroundStyle(.secondary)
                 Text(path).textSelection(.enabled)
-                Text("可能被移动或删除了，或者放它的硬盘没有插上。云端的笔记没有受影响。")
+                Text(notebook.kind == .localFolder
+                     ? "可能被移动或删除了，或者放它的硬盘没有插上。记特没有在别处另存一份，也不会去改动任何东西。"
+                     : "可能被移动或删除了，或者放它的硬盘没有插上。云端的笔记没有受影响。")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -59,7 +61,9 @@ struct MissingFolderView: View {
                             Button("重新下载到原位置…") { confirmingDownload = true }
                         }
                     }
-                    Text("文件夹只是被移走了？选「重新选择文件夹」指向它，还没同步的修改都在里面。\n文件夹已经没了？选「重新下载」，把云端的内容放回原位置（还没同步的修改就没有了）。")
+                    Text(notebook.kind == .localFolder
+                         ? "文件夹只是被移走了？选「重新选择文件夹」指向它，还没保存的修改都在里面。"
+                         : "文件夹只是被移走了？选「重新选择文件夹」指向它，还没同步的修改都在里面。\n文件夹已经没了？选「重新下载」，把云端的内容放回原位置（还没同步的修改就没有了）。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

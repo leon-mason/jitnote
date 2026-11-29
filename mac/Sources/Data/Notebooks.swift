@@ -85,12 +85,14 @@ final class Notebooks: ObservableObject {
     func relocate(_ notebook: Notebook, to folder: URL) async throws {
         let origin = try? await Self.background { try NotebookGit(workTree: folder).originUrl() }
         let others = state.notebooks.filter { $0.id != notebook.id }.map(dir)
-        if let problem = NotebookFolders.relocationProblem(folder: folder, originUrl: origin ?? nil, expectedRemote: notebook.remoteUrl ?? "", otherNotebooks: others) {
+        if let problem = NotebookFolders.relocationProblem(folder: folder, originUrl: origin ?? nil, expectedRemote: notebook.remoteUrl, otherNotebooks: others) {
             throw SyncError(.other, problem)
         }
+        let localFolder = notebook.kind == .localFolder
         updateNotebook(notebook.id) {
             $0.folderPath = folder.path
-            $0.folderChosen = !NotebookFolders.isInDefaultRoot(folder)
+            // A local folder is the user's wherever it sits, so removing the notebook never deletes it.
+            $0.folderChosen = localFolder || !NotebookFolders.isInDefaultRoot(folder)
         }
         revision += 1
         folderChecks += 1
@@ -347,9 +349,12 @@ final class Notebooks: ObservableObject {
     /// Records a version of just [paths] before the app deletes or overwrites them: with no commit
     /// between syncs, text that was never synced would otherwise be gone for good.
     func keepVersion(_ notebook: Notebook, paths: [String]) async {
-        guard let account = account(notebook.accountId) else { return }
-        let author = author(account), device = device
-        _ = try? await run(notebook) { try $0.commitPaths(paths, author: author, device: device) }
+        guard let author = try? await syncAuthor(notebook) else { return }
+        let cloud = notebook.kind == .cloud, device = device
+        _ = try? await run(notebook) {
+            $0.writesIdentity = cloud
+            try $0.commitPaths(paths, author: author, device: device)
+        }
     }
 
     private func queue(for notebook: Notebook) -> DispatchQueue {
@@ -509,9 +514,12 @@ final class Notebooks: ObservableObject {
     }
 
     func restore(_ notebook: Notebook, path: String, commit: String) async throws {
-        guard let account = account(notebook.accountId) else { return }
-        let author = author(account), device = device
-        try await run(notebook) { try $0.restore(path, commit: commit, author: author, device: device) }
+        let author = try await syncAuthor(notebook)
+        let cloud = notebook.kind == .cloud, device = device
+        try await run(notebook) {
+            $0.writesIdentity = cloud
+            try $0.restore(path, commit: commit, author: author, device: device)
+        }
         revision += 1
     }
 

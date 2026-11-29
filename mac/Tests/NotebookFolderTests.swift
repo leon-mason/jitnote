@@ -152,6 +152,19 @@ enum NotebookFolderTests {
             try expectEqual(again.remoteUrl, nil)
         },
 
+        TestCase("aNotebookWithNoRemoteIsFoundAgainInAFolderWithNoRemote") { root in
+            let mine = try NotebookGitTests.workingCopy(root.appendingPathComponent("mine"))
+            try NotebookGitTests.write(mine, "note.md", "hello")
+            try expect(NotebookFolders.relocationProblem(
+                folder: mine.workTree, originUrl: try mine.originUrl(), expectedRemote: nil, otherNotebooks: []) == nil)
+
+            // A folder that belongs to a cloud notebook is a different notebook.
+            let cloud = try NotebookGitTests.Cloud(root)
+            let cloned = try cloud.device("cloned")
+            try expect(NotebookFolders.relocationProblem(
+                folder: cloned.workTree, originUrl: try cloned.originUrl(), expectedRemote: nil, otherNotebooks: [])?.contains("另一个笔记本") == true)
+        },
+
         TestCase("aFolderIsMissingWhenItIsGoneOrNoLongerANotebook") { root in
             try expect(NotebookFolders.isMissing(root.appendingPathComponent("never-there")))
             let empty = root.appendingPathComponent("empty")
