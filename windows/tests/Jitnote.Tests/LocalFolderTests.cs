@@ -259,6 +259,34 @@ public class LocalFolderTests : IDisposable
     }
 
     [Fact]
+    public void AFolderAnotherNotebookUsesOrThatIsGoneIsRefused()
+    {
+        var mine = Working();
+        Assert.Contains("已经", NotebookFolders.RelocationProblem(mine.WorkTree, null, null, new[] { mine.WorkTree })!);
+        var gone = Path.Combine(root, "gone");
+        Assert.Contains("没有笔记本", NotebookFolders.RelocationProblem(gone, null, null, Array.Empty<string>())!);
+    }
+
+    [Fact]
+    public void DeletingANoteKeepsTheTextItHad()
+    {
+        var git = Working();
+        git.WritesIdentity = false;
+        Write(git, "note.md", "text is worth keeping");
+        // What the app does before removing the file.
+        git.CommitPaths(new[] { "note.md" }, Author, "pc");
+        File.Delete(Path.Combine(git.WorkTree, "note.md"));
+
+        var versions = git.History("note.md");
+        Assert.Equal(2, versions.Count);
+        Assert.Contains("编辑", versions[0].Message);
+
+        // Restoring puts the older text back, so a note deleted here is never gone for good.
+        git.Restore("note.md", versions[^1].Commit, Author, "pc");
+        Assert.Equal("hello", File.ReadAllText(Path.Combine(git.WorkTree, "note.md")));
+    }
+
+    [Fact]
     public void ThisComputersSettingsAreReadTheWayGitReadsThem()
     {
         var first = Path.Combine(root, "config-a");
