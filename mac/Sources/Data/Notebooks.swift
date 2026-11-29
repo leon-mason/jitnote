@@ -437,10 +437,12 @@ final class Notebooks: ObservableObject {
             // already does it for that folder (see `TransferContext`).
             var credentials: Credentials?
             if let account = account(notebook.accountId) { credentials = try await self.credentials(account) }
-            let writesIdentity = notebook.kind == .cloud, device = device
+            let cloud = notebook.kind == .cloud, device = device
+            let authentication = cloud ? NotebookGit.RemoteAuthentication.account : .thisMac
             let result = try await run(notebook) {
-                $0.writesIdentity = writesIdentity
-                return try $0.sync(credentials: credentials, author: author, device: device, choices: choices)
+                $0.writesIdentity = cloud
+                return try $0.sync(credentials: credentials, authentication: authentication,
+                                   author: author, device: device, choices: choices)
             }
             if !result.pending.isEmpty {
                 // Not finished: no "synced" time and no message, just the question.
@@ -461,11 +463,7 @@ final class Notebooks: ObservableObject {
                 }
             }
         } catch {
-            let failure = NotebookGit.classify(error)
-            // A local folder has no account to reconnect: say what is actually wrong.
-            let message = notebook.kind == .localFolder && failure.kind == .auth
-                ? "连不上这个文件夹的云端。请先在平时用的工具里确认它能同步，再回来试。"
-                : failure.message
+            let message = NotebookGit.classify(error).message
             updateNotebook(notebook.id) { $0.lastSyncError = message }
             syncMessage = SyncMessage(notebookId: notebook.id, ok: false, text: message)
         }

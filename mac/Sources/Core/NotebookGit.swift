@@ -98,13 +98,41 @@ final class NotebookGit: @unchecked Sendable {
         }
     }
 
+    /// How a remote expects to be authenticated: with the connected account's token, or the way this Mac
+    /// already does it for a folder the user works in (design.md「用已有的仓库做笔记本」).
+    enum RemoteAuthentication {
+        case account
+        case thisMac
+    }
+
     /// [choices] settles conflicts a previous call reported in `SyncResult.pending`: which side wins, by path.
-    func sync(credentials: Credentials?, author: Author, device: String, choices: [String: Side] = [:]) throws -> SyncResult {
+    func sync(credentials: Credentials?, authentication: RemoteAuthentication = .account, author: Author,
+              device: String, choices: [String: Side] = [:]) throws -> SyncResult {
         do {
-            return try withRepo { try syncInternal($0, credentials: credentials, author: author, device: device, choices: choices) }
+            return try withRepo {
+                try syncInternal($0, credentials: credentials, author: author, device: device, choices: choices)
+            }
         } catch {
+            // A remote reached over SSH is the user's own setup, so its refusals need their own words: the
+            // account message below would send them to a screen that cannot help.
+            if let ssh = Self.classifySSH(error, url: sshRemoteUrl()) { throw ssh }
+            if authentication == .thisMac, (error as? GitError)?.code == GIT_EAUTH.rawValue {
+                throw SyncError(.auth, "连不上这个文件夹的云端：这台电脑上没有它的凭据。请先在平时用的工具里确认它能同步，再回来试。")
+            }
             throw Self.classify(error)
         }
+    }
+
+    /// The remote's address when this notebook syncs over SSH; nil when it does not, or has no remote.
+    private func sshRemoteUrl() -> String? {
+        let url = (try? withRepo { repo -> String? in
+            guard let branch = try? branchName(repo), let target = try remoteTarget(repo, branch: branch) else { return nil }
+            let remote = try lookupRemote(repo, target.name)
+            defer { git_remote_free(remote) }
+            return git_remote_url(remote).map { String(cString: $0) }
+        }) ?? nil
+        guard let url, TransferContext.isSSH(url) else { return nil }
+        return url
     }
 
     /// Versions of [path], newest first.
@@ -166,7 +194,8 @@ final class NotebookGit: @unchecked Sendable {
                 return SyncResult(pulled: pulled, pushed: false, committed: committed, resolved: resolved, pending: [])
             }
             if try push(repo, branch: branch, to: target, credentials: credentials) {
-                try ensureUpstream(repo, branch: branch, target: target)
+                // Only a folder the app made is ours to configure: a local folder keeps its own setup.
+                if writesIdentity { try ensureUpstream(repo, branch: branch, target: target) }
                 return SyncResult(pulled: pulled, pushed: true, committed: committed, resolved: resolved, pending: [])
             }
             // Someone pushed between our fetch and push: fetch and merge again.
@@ -783,6 +812,34 @@ final class NotebookGit: @unchecked Sendable {
 
     // MARK: - Statics
 
+#if GN_DEBUG_HOOKS
+    /// Read-only: connects to [url] and counts the references it lists. Nothing is sent or written. The
+    /// debug build uses this to check that this Mac's keys get through the callback above, which no unit
+    /// test can do without a server.
+    static func probe(url: String) throws -> Int {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("jitnote-probe-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var repo: OpaquePointer?
+        try Git2.check(git_repository_init(&repo, dir.path, 1))
+        defer { git_repository_free(repo) }
+        var remote: OpaquePointer?
+        try Git2.check(git_remote_create_anonymous(&remote, repo, url))
+        defer { git_remote_free(remote) }
+        let context = TransferContext(credentials: nil)
+        var callbacks = git_remote_callbacks()
+        try Git2.check(git_remote_init_callbacks(&callbacks, UInt32(GIT_REMOTE_CALLBACKS_VERSION)))
+        context.install(&callbacks)
+        try withExtendedLifetime(context) {
+            try Git2.check(git_remote_connect(remote, GIT_DIRECTION_FETCH, &callbacks, nil, nil))
+        }
+        defer { git_remote_disconnect(remote) }
+        var heads: UnsafeMutablePointer<UnsafePointer<git_remote_head>?>?
+        var count = 0
+        try Git2.check(git_remote_ls(&heads, &count, remote))
+        return count
+    }
+#endif
+
     /// Downloads [url] into [dir]. Works for empty repositories too.
     @discardableResult
     static func clone(url: String, into dir: URL, credentials: Credentials?, onProgress: ((Int, Int) -> Void)? = nil) throws -> NotebookGit {
@@ -902,6 +959,35 @@ final class NotebookGit: @unchecked Sendable {
             return String(name.dropLast(ext.count))
         }
         return name
+    }
+
+    /// What a refused SSH login means, in words that avoid the machinery's name (design.md「同步规则」).
+    /// Only for errors from a remote reached over SSH; everything else keeps `classify`.
+    static func classifySSH(_ error: Error, url: String?) -> SyncError? {
+        guard let url, let gitError = error as? GitError else { return nil }
+        let host = host(of: url)
+        switch gitError.code {
+        case GIT_ECERTIFICATE.rawValue:
+            return SyncError(.network, "这台电脑还没连过「\(host)」，记特不会替你跟它建立信任。请先在「终端」里连一次，确认是它本人，再回来同步。")
+        case GIT_EAUTH.rawValue:
+            return SyncError(.auth, "连不上「\(host)」：这台电脑上没有可用的密钥，或者密钥需要口令。请先在「终端」里用这个地址连一次。密钥不叫默认名字、或者靠设置里的别名指定时，记特找不到它。")
+        default:
+            return nil
+        }
+    }
+
+    /// The host part of an SSH address, for showing to the user.
+    static func host(of url: String) -> String {
+        if url.hasPrefix("ssh://") {
+            var rest = String(url.dropFirst("ssh://".count))
+            if let at = rest.firstIndex(of: "@") { rest = String(rest[rest.index(after: at)...]) }
+            rest = rest.split(separator: "/").first.map(String.init) ?? rest
+            return rest.split(separator: ":").first.map(String.init) ?? rest
+        }
+        if let at = url.firstIndex(of: "@"), let colon = url.firstIndex(of: ":"), at < colon {
+            return String(url[url.index(after: at)..<colon])
+        }
+        return url
     }
 
     static func classify(_ error: Error) -> SyncError {
