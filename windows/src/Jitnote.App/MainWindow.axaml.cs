@@ -250,6 +250,7 @@ public partial class MainWindow : Window
         var notebook = session.Current;
         NotebookPicker.ItemsSource = session.State.Notebooks;
         NotebookPicker.SelectedItem = notebook;
+        UnsyncedLabel.Text = notebook?.Kind == NotebookKind.LOCAL_FOLDER ? "有还没保存的修改" : "有未同步的修改";
         UnsyncedLabel.IsVisible = session.Unsynced;
         StatusLabel.Text = session.Status ?? notebook?.LastSyncError ?? "";
         SyncButton.Content = session.Syncing ? "正在同步" : "同步";
@@ -260,7 +261,9 @@ public partial class MainWindow : Window
         {
             Tree.Children.Add(new TextBlock
             {
-                Text = session.State.Accounts.Count == 0 ? "先连接一个云端账号。" : "还没有笔记本。",
+                Text = session.State.Accounts.Count == 0
+                    ? "还没有笔记本。点「添加笔记本」，可以打开电脑上已经在用的文件夹，也可以先连接云端账号。"
+                    : "还没有笔记本。",
                 TextWrapping = TextWrapping.Wrap,
             });
         }
@@ -275,7 +278,7 @@ public partial class MainWindow : Window
         ShowOpen();
         filling = false;
         if (session.Pending.Count > 0 && !Scrim.IsVisible) ShowConflicts();
-        else if (session.State.Accounts.Count == 0 && !Scrim.IsVisible) ShowConnect(true);
+        // No account is not an error to interrupt with: a folder on this computer can be opened without one.
     }
 
     Button RowButton(FileTree.Row row)
@@ -722,9 +725,12 @@ public partial class MainWindow : Window
     async Task ConfirmDelete(string? path)
     {
         if (path == null) return;
+        var wording = session.Current?.Kind == NotebookKind.LOCAL_FOLDER
+            ? "文件夹里的笔记会一起删除。同步时这次删除会记进历史版本，误删了还能找回。"
+            : "文件夹里的笔记会一起删除。同步后其他设备上也会删除。误删了也不用怕，历史版本里还能找回。";
         OpenDialog(
             new TextBlock { Text = "删除「" + Path.GetFileName(path) + "」？", FontSize = 18, TextWrapping = TextWrapping.Wrap },
-            new TextBlock { Text = "文件夹里的笔记会一起删除。同步后其他设备上也会删除。误删了也不用怕，历史版本里还能找回。", TextWrapping = TextWrapping.Wrap },
+            new TextBlock { Text = wording, TextWrapping = TextWrapping.Wrap },
             Buttons(("取消", () => CloseDialog()), ("删除", () => { CloseDialog(); _ = session.DeleteItem(path); })));
         await Task.CompletedTask;
     }
@@ -780,11 +786,15 @@ public partial class MainWindow : Window
 
     void ShowAddNotebook()
     {
-        if (session.State.Accounts.Count == 0) { ShowConnect(false); return; }
-        var account = session.AccountOf(session.Current ?? session.State.Notebooks.FirstOrDefault() ?? new Notebook())
-            ?? session.State.Accounts[0];
-        var accounts = new ComboBox { ItemsSource = session.State.Accounts, SelectedItem = account };
-        var mode = new ComboBox { ItemsSource = new[] { "新建", "用已有的" }, SelectedIndex = 0 };
+        var hasAccounts = session.State.Accounts.Count > 0;
+        Account? account = hasAccounts
+            ? session.AccountOf(session.Current ?? session.State.Notebooks.FirstOrDefault() ?? new Notebook())
+                ?? session.State.Accounts[0]
+            : null;
+        // Even with no account there is something to add: a folder the user already works in.
+        var modes = hasAccounts ? new[] { "新建", "用已有的", "打开本地文件夹" } : new[] { "打开本地文件夹" };
+        var mode = new ComboBox { ItemsSource = modes, SelectedIndex = 0 };
+        var accounts = new ComboBox { ItemsSource = session.State.Accounts, SelectedItem = account, IsVisible = hasAccounts };
         var name = new TextBox { Watermark = "笔记本名称" };
         var folderBox = new TextBox { IsReadOnly = true, Text = NotebookFolders.DefaultFolder("笔记本") };
         string? picked = null;
@@ -792,6 +802,14 @@ public partial class MainWindow : Window
         var error = new TextBlock { Foreground = Brushes.Firebrick, TextWrapping = TextWrapping.Wrap };
         var url = new TextBox { Watermark = "https://gitee.com/…", IsVisible = false };
         var list = new StackPanel { Spacing = 4, IsVisible = false };
+
+        // 打开本地文件夹：挑一个本来就有版本记录、平时已经在用的文件夹。留在原处，不复制、不改动。
+        var localFolder = new TextBox { IsReadOnly = true, Watermark = "还没有选" };
+        var localName = new TextBox { Watermark = "在 App 里叫什么（可不填）" };
+        var localProblem = new TextBlock { Foreground = Brushes.Firebrick, TextWrapping = TextWrapping.Wrap };
+        var localPick = new Button { Content = "选择…", HorizontalAlignment = HorizontalAlignment.Left };
+        string? localPicked = null;
+
         void RefreshFolder()
         {
             var label = name.Text?.Trim();
@@ -801,36 +819,98 @@ public partial class MainWindow : Window
         }
         name.TextChanged += (_, _) => RefreshFolder();
         url.TextChanged += (_, _) => RefreshFolder();
+
+        var cloudPanel = new StackPanel
+        {
+            Spacing = 8,
+            Children =
+            {
+                accounts,
+                name,
+                url,
+                list,
+                new TextBlock { Text = "保存位置", Opacity = 0.7 },
+                folderBox,
+                new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 8,
+                    Children =
+                    {
+                        Act("用默认位置", () => { picked = null; RefreshFolder(); }),
+                        Act("更改…", () => _ = PickFolder()),
+                    },
+                },
+                new TextBlock { Text = "创建后不能更改位置。", Opacity = 0.7 },
+                warning,
+            },
+        };
+        var localPanel = new StackPanel
+        {
+            Spacing = 8,
+            IsVisible = false,
+            Children =
+            {
+                new TextBlock
+                {
+                    Text = "选一个你平时已经在用的文件夹。它留在原处，里面的文件不会被改动，同步用的还是它原来的设置。",
+                    Opacity = 0.7,
+                    TextWrapping = TextWrapping.Wrap,
+                },
+                localFolder,
+                localPick,
+                localName,
+                localProblem,
+                new TextBlock
+                {
+                    Text = "移除这个笔记本时，文件夹和里面的所有东西都原样保留。",
+                    Opacity = 0.7,
+                    TextWrapping = TextWrapping.Wrap,
+                },
+            },
+        };
+
+        var primary = new Button { Content = "开始" };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
+        buttons.Children.Add(Act("取消", () => CloseDialog()));
+        buttons.Children.Add(primary);
+        primary.Click += (_, _) => _ = Start();
+
+        bool Local() => mode.SelectedIndex == modes.Length - 1;
+        void ShowMode()
+        {
+            var local = Local();
+            cloudPanel.IsVisible = !local;
+            localPanel.IsVisible = local;
+            primary.Content = local ? "打开" : "开始";
+            primary.IsEnabled = !local || (localPicked != null && (localProblem.Text ?? "").Length == 0);
+            error.Text = "";
+        }
+
         mode.SelectionChanged += async (_, _) =>
         {
+            ShowMode();
+            if (Local() || account is not { } chosen) return;
             var existing = mode.SelectedIndex == 1;
-            url.IsVisible = existing && account.Provider == Provider.OTHER;
-            list.IsVisible = existing && account.Provider != Provider.OTHER;
+            url.IsVisible = existing && chosen.Provider == Provider.OTHER;
+            list.IsVisible = existing && chosen.Provider != Provider.OTHER;
             name.Watermark = existing ? "在这台电脑上叫什么（可不填）" : "笔记本名称";
-            if (existing && account.Provider != Provider.OTHER) await FillRepos();
+            if (existing && chosen.Provider != Provider.OTHER) await FillRepos();
         };
         accounts.SelectionChanged += (_, _) =>
         {
             if (accounts.SelectedItem is Account chosen) account = chosen;
         };
+        localPick.Click += (_, _) => _ = PickLocalFolder();
         OpenDialog(
             new TextBlock { Text = "添加笔记本", FontSize = 18 },
-            accounts,
             mode,
-            name,
-            url,
-            list,
-            new TextBlock { Text = "保存位置", Opacity = 0.7 },
-            folderBox,
-            new TextBlock { Text = "创建后不能更改位置。", Opacity = 0.7 },
-            warning,
+            cloudPanel,
+            localPanel,
             error,
-            Buttons(
-                ("用默认位置", () => { picked = null; RefreshFolder(); }),
-                ("更改…", () => _ = PickFolder()),
-                ("取消", () => CloseDialog()),
-                ("开始", () => _ = Start())));
+            buttons);
         RefreshFolder();
+        ShowMode();
 
         async Task PickFolder()
         {
@@ -840,6 +920,19 @@ public partial class MainWindow : Window
             RefreshFolder();
             var problem = NotebookFolders.Problem(picked, session.State.Notebooks.Select(session.FolderOf).ToList());
             error.Text = problem ?? "";
+        }
+
+        async Task PickLocalFolder()
+        {
+            var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { AllowMultiple = false, Title = "选一个已经在用的笔记本文件夹" });
+            if (folders.Count == 0) return;
+            localPicked = folders[0].Path.LocalPath;
+            localFolder.Text = localPicked;
+            if ((localName.Text ?? "").Trim().Length == 0)
+                localName.Text = System.IO.Path.GetFileName(localPicked.TrimEnd(System.IO.Path.DirectorySeparatorChar));
+            localProblem.Text = NotebookFolders.ExistingRepositoryProblem(localPicked, session.State.Notebooks.Select(session.FolderOf).ToList()) ?? "";
+            localPick.Content = "更改…";
+            primary.IsEnabled = (localProblem.Text ?? "").Length == 0;
         }
 
         async Task FillRepos()
@@ -888,13 +981,25 @@ public partial class MainWindow : Window
                 lines.Add(new TextBlock { Text = "注意：这个仓库是公开的，所有人都能看到里面的笔记。", Foreground = new SolidColorBrush(Color.Parse("#B86E00")), TextWrapping = TextWrapping.Wrap });
             if (repo.SizeKb is > 50 * 1024)
                 lines.Add(new TextBlock { Text = "这个仓库比较大（约 " + (repo.SizeKb.Value / 1024) + " MB），第一次下载会花一些时间。", TextWrapping = TextWrapping.Wrap });
-            lines.Add(Buttons(("换一个", () => ShowAddNotebook()), ("开始下载", () => _ = RunImport(repo.CloneUrl, name.Text ?? repo.DisplayName))));
+            lines.Add(Buttons(("换一个", () => ShowAddNotebook()), ("开始下载", () => _ = RunImport(account!, repo.CloneUrl, name.Text ?? repo.DisplayName))));
             OpenDialog(lines.ToArray());
         }
 
         async Task Start()
         {
+            if (Local())
+            {
+                if (localPicked == null) { localProblem.Text = "请先选一个文件夹。"; return; }
+                try
+                {
+                    session.OpenLocalFolder(localPicked, localName.Text ?? "");
+                    CloseDialog();
+                }
+                catch (Exception exception) { localProblem.Text = exception.Message; }
+                return;
+            }
             if (accounts.SelectedItem is Account chosen) account = chosen;
+            if (account is not { } owner) return;
             try
             {
                 if (mode.SelectedIndex == 0)
@@ -905,11 +1010,11 @@ public partial class MainWindow : Window
                     if (!RepoNames.IsValid(slug) && !slug.StartsWith("notes-", StringComparison.Ordinal))
                         throw new SyncException(SyncErrorKind.Other, "这个名称不合适，请换一个");
                     var progress = new Progress<string>(text => error.Text = text);
-                    await session.CreateNotebook(account, title, slug, picked, progress);
+                    await session.CreateNotebook(owner, title, slug, picked, progress);
                 }
                 else if (url.IsVisible)
                 {
-                    await RunImport(RepoUrls.ToCloneUrl(url.Text ?? ""), name.Text ?? "");
+                    await RunImport(owner, RepoUrls.ToCloneUrl(url.Text ?? ""), name.Text ?? "");
                     return;
                 }
                 else return;
@@ -918,12 +1023,12 @@ public partial class MainWindow : Window
             catch (Exception exception) { error.Text = exception.Message; }
         }
 
-        async Task RunImport(string cloneUrl, string display)
+        async Task RunImport(Account owner, string cloneUrl, string display)
         {
             try
             {
                 var progress = new Progress<string>(text => StatusLabel.Text = text);
-                await session.ImportNotebook(account, cloneUrl, display, picked, progress);
+                await session.ImportNotebook(owner, cloneUrl, display, picked, progress);
                 CloseDialog();
             }
             catch (Exception exception) { error.Text = exception.Message; OpenDialog(new TextBlock { Text = exception.Message, TextWrapping = TextWrapping.Wrap }, Buttons(("关闭", () => CloseDialog()))); }
@@ -958,6 +1063,9 @@ public partial class MainWindow : Window
             new TextBlock { Text = "打开笔记时" },
             view,
         };
+        // Accounts used to be reachable only through a dialog that popped up on its own; a folder on this
+        // computer needs no account, so the one place to add one is here.
+        rows.Add(Act("连接云端账号…", () => ShowConnect(false)));
         foreach (var account in session.State.Accounts)
         {
             rows.Add(new TextBlock { Text = account.Provider.Label() + " · " + account.Login });
@@ -1003,7 +1111,9 @@ public partial class MainWindow : Window
             new TextBlock { Text = "从这台电脑移除「" + notebook.Name + "」？", FontSize = 18, TextWrapping = TextWrapping.Wrap },
             new TextBlock
             {
-                Text = keeps ? "文件夹是你自己选的，里面的文件会原样留在原地。云端不受影响。" : "只会删除这台电脑上的副本。云端不受影响。",
+                Text = notebook.Kind == NotebookKind.LOCAL_FOLDER
+                    ? "文件夹和里面的东西都原样留在原地，记特只是不再管它。"
+                    : keeps ? "文件夹是你自己选的，里面的文件会原样留在原地。云端不受影响。" : "只会删除这台电脑上的副本。云端不受影响。",
                 TextWrapping = TextWrapping.Wrap,
             },
             Buttons(("取消", ShowSettings), ("移除", () => { session.RemoveLocal(notebook); CloseDialog(); })));
@@ -1094,16 +1204,35 @@ public partial class MainWindow : Window
     {
         var notebook = session.Current;
         if (notebook == null) return;
+        var local = notebook.Kind == NotebookKind.LOCAL_FOLDER;
         var error = new TextBlock { Foreground = Brushes.Firebrick, TextWrapping = TextWrapping.Wrap };
+        var actions = new List<(string Text, Action Click)>
+        {
+            ("重新检查", () => { if (!session.Missing(notebook)) CloseDialog(); else error.Text = "还是找不到"; }),
+            ("重新选择文件夹…", () => _ = Pick()),
+        };
+        // A folder that was never in the cloud has nothing to download: it is the only copy there is.
+        if (!local) actions.Add(("重新下载到原位置…", () => ConfirmRedownload(notebook)));
         OpenDialog(
             new TextBlock { Text = "找不到「" + notebook.Name + "」的文件夹", FontSize = 18, TextWrapping = TextWrapping.Wrap },
             new TextBlock { Text = session.FolderOf(notebook), TextWrapping = TextWrapping.Wrap },
-            new TextBlock { Text = "可能被移动或删除了，或者放它的硬盘没有插上。云端的笔记没有受影响。", TextWrapping = TextWrapping.Wrap },
+            new TextBlock
+            {
+                Text = local
+                    ? "可能被移动或删除了，或者放它的硬盘没有插上。记特没有在别处另存一份，也不会去改动任何东西。"
+                    : "可能被移动或删除了，或者放它的硬盘没有插上。云端的笔记没有受影响。",
+                TextWrapping = TextWrapping.Wrap,
+            },
+            new TextBlock
+            {
+                Text = local
+                    ? "文件夹只是被移走了？选「重新选择文件夹」指向它，还没保存的修改都在里面。"
+                    : "文件夹只是被移走了？选「重新选择文件夹」指向它，还没同步的修改都在里面。",
+                Opacity = 0.7,
+                TextWrapping = TextWrapping.Wrap,
+            },
             error,
-            Buttons(
-                ("重新检查", () => { if (!session.Missing(notebook)) CloseDialog(); else error.Text = "还是找不到"; }),
-                ("重新选择文件夹…", () => _ = Pick()),
-                ("重新下载到原位置…", () => ConfirmRedownload(notebook))));
+            Buttons(actions.ToArray()));
 
         async Task Pick()
         {

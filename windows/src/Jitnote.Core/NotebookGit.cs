@@ -27,6 +27,12 @@ public sealed class NotebookGit
 
     public string WorkTree { get; }
 
+    /// <summary>
+    /// False for a folder the user already works in: its own settings decide who its versions are named
+    /// after, and a push must not write an upstream into configuration the app was only lent.
+    /// </summary>
+    public bool WritesIdentity { get; set; } = true;
+
     public NotebookGit(string workTree)
     {
         GitNative.Initialize();
@@ -36,6 +42,24 @@ public sealed class NotebookGit
     public string? OriginUrl()
     {
         return WithRepo(repo => repo.Network.Remotes[RemoteName]?.Url);
+    }
+
+    /// <summary>
+    /// Who this folder's own versions are recorded under: what the folder itself says, then what this
+    /// computer says, per field. Null when neither has both, so a sync can say why instead of guessing.
+    /// </summary>
+    public Author? LocalAuthor()
+    {
+        return WithRepo(repo =>
+        {
+            var name = ConfigString(repo, "user.name");
+            var email = ConfigString(repo, "user.email");
+            if (name != null && email != null) return new Author(name, email);
+            var (globalName, globalEmail) = GlobalGitConfig.Identity();
+            name ??= globalName;
+            email ??= globalEmail;
+            return name != null && email != null ? new Author(name, email) : null;
+        });
     }
 
     public bool HasLocalChanges() => WithRepo(repo => !IsClean(repo));
@@ -48,7 +72,10 @@ public sealed class NotebookGit
             if (!IsClean(repo)) return true;
             var head = HeadCommit(repo);
             if (head == null) return false;
-            var remote = RemoteCommit(repo, BranchName(repo));
+            // A folder with no remote has nowhere to be out of step with: its versions are the end of a sync.
+            var target = RemoteTargetFor(repo, BranchName(repo));
+            if (target == null) return false;
+            var remote = RemoteCommit(repo, target);
             if (remote == null) return true;
             return !IsAncestor(repo, head, remote);
         });
@@ -175,29 +202,32 @@ public sealed class NotebookGit
             ApplyIdentity(repo, author);
             var legacy = Path.Combine(GitDir, "jitnote", "conflicts.json");
             if (File.Exists(legacy)) File.Delete(legacy);
-            CommitAllInternal(repo, author, device, null);
+            var committed = CommitAllInternal(repo, author, device, null);
             var branch = BranchName(repo);
+            // No remote is not a failure: the version just recorded is the end of a sync for this folder.
+            var target = RemoteTargetFor(repo, branch);
+            if (target == null) return new SyncResult(false, false, 0, Array.Empty<PendingConflict>(), committed);
             var pulled = false;
             var resolved = 0;
             for (var attempt = 0; attempt < MaxAttempts; attempt++)
             {
-                Fetch(repo, credentials);
-                var remote = RemoteCommit(repo, branch);
+                Fetch(repo, target, credentials);
+                var remote = RemoteCommit(repo, target);
                 if (remote != null)
                 {
                     var merge = MergeRemote(repo, remote, branch, author, device, choices);
                     if (merge.Pending.Count > 0)
-                        return new SyncResult(pulled, false, resolved, merge.Pending);
+                        return new SyncResult(pulled, false, resolved, merge.Pending, committed);
                     pulled = pulled || merge.Changed;
                     resolved += merge.Resolved;
                 }
                 var local = HeadCommit(repo);
                 if (local == null || remote != null && local.Id == remote.Id)
-                    return new SyncResult(pulled, false, resolved, Array.Empty<PendingConflict>());
-                if (Push(repo, branch, credentials))
+                    return new SyncResult(pulled, false, resolved, Array.Empty<PendingConflict>(), committed);
+                if (Push(repo, branch, target, credentials))
                 {
-                    EnsureUpstream(repo, branch);
-                    return new SyncResult(pulled, true, resolved, Array.Empty<PendingConflict>());
+                    EnsureUpstream(repo, branch, target);
+                    return new SyncResult(pulled, true, resolved, Array.Empty<PendingConflict>(), committed);
                 }
             }
             throw new SyncException(SyncErrorKind.Rejected, "云端在同步期间不断变化，请稍后再试");
@@ -208,11 +238,11 @@ public sealed class NotebookGit
         }
     }
 
-    void Fetch(Repository repo, Credentials? credentials)
+    void Fetch(Repository repo, RemoteTarget target, Credentials? credentials)
     {
-        var remote = repo.Network.Remotes[RemoteName] ?? throw new SyncException(SyncErrorKind.Other, "这个笔记本没有云端地址");
+        var remote = repo.Network.Remotes[target.Name] ?? throw new SyncException(SyncErrorKind.Other, "这个笔记本没有云端地址");
         var specs = remote.FetchRefSpecs.Select(spec => spec.Specification).ToList();
-        if (specs.Count == 0) specs.Add($"+refs/heads/*:refs/remotes/{RemoteName}/*");
+        if (specs.Count == 0) specs.Add($"+refs/heads/*:refs/remotes/{target.Name}/*");
         var options = new FetchOptions { Prune = true, CredentialsProvider = CredentialHandler(credentials) };
         Commands.Fetch(repo, remote.Name, specs, options, "fetch");
     }
@@ -305,7 +335,7 @@ public sealed class NotebookGit
         return stages.Count;
     }
 
-    bool Push(Repository repo, string branch, Credentials? credentials)
+    bool Push(Repository repo, string branch, RemoteTarget target, Credentials? credentials)
     {
         string? rejection = null;
         var options = new PushOptions
@@ -315,7 +345,7 @@ public sealed class NotebookGit
         };
         try
         {
-            repo.Network.Push(repo.Network.Remotes[RemoteName], $"refs/heads/{branch}:refs/heads/{branch}", options);
+            repo.Network.Push(repo.Network.Remotes[target.Name], $"refs/heads/{branch}:refs/heads/{target.Branch}", options);
         }
         catch (NonFastForwardException)
         {
@@ -536,9 +566,28 @@ public sealed class NotebookGit
 
     static Commit? HeadCommit(Repository repo) => repo.Info.IsHeadUnborn ? null : repo.Head.Tip;
 
-    static Commit? RemoteCommit(Repository repo, string branch)
+    /// <summary>
+    /// Which remote a sync uses, and under which branch it is found there: the branch's own upstream when
+    /// one is set, else <c>origin</c> with the same branch name, else nothing at all. A branch that tracks
+    /// itself (".") is the local case and means no upstream.
+    /// </summary>
+    public static RemoteTarget? RemoteTargetFor(Repository repo, string branch)
     {
-        var reference = repo.Refs[$"refs/remotes/{RemoteName}/{branch}"];
+        var configured = ConfigString(repo, "branch." + branch + ".remote");
+        if (!string.IsNullOrEmpty(configured) && configured != "." && repo.Network.Remotes[configured] != null)
+        {
+            var merge = ConfigString(repo, "branch." + branch + ".merge");
+            var named = merge != null && merge.StartsWith("refs/heads/", StringComparison.Ordinal)
+                ? merge["refs/heads/".Length..]
+                : branch;
+            return new RemoteTarget(configured, named);
+        }
+        return repo.Network.Remotes[RemoteName] != null ? new RemoteTarget(RemoteName, branch) : null;
+    }
+
+    static Commit? RemoteCommit(Repository repo, RemoteTarget target)
+    {
+        var reference = repo.Refs[$"refs/remotes/{target.Name}/{target.Branch}"];
         var id = (reference as DirectReference)?.Target.Id;
         return id == null ? null : repo.Lookup<Commit>(id);
     }
@@ -654,8 +703,9 @@ public sealed class NotebookGit
             repo.Refs.UpdateTarget("HEAD", name);
     }
 
-    static void ApplyIdentity(Repository repo, Author author)
+    void ApplyIdentity(Repository repo, Author author)
     {
+        if (!WritesIdentity) return;
         // Give other tools a name, but never replace one the user already chose. This app's own versions name their author explicitly.
         if (ConfigString(repo, "user.name") == null)
             repo.Config.Set("user.name", author.Name, ConfigurationLevel.Local);
@@ -663,11 +713,12 @@ public sealed class NotebookGit
             repo.Config.Set("user.email", author.Email, ConfigurationLevel.Local);
     }
 
-    static void EnsureUpstream(Repository repo, string branch)
+    void EnsureUpstream(Repository repo, string branch, RemoteTarget target)
     {
+        if (!WritesIdentity) return;
         if (ConfigString(repo, "branch." + branch + ".remote") != null) return;
-        repo.Config.Set("branch." + branch + ".remote", RemoteName, ConfigurationLevel.Local);
-        repo.Config.Set("branch." + branch + ".merge", "refs/heads/" + branch, ConfigurationLevel.Local);
+        repo.Config.Set("branch." + branch + ".remote", target.Name, ConfigurationLevel.Local);
+        repo.Config.Set("branch." + branch + ".merge", "refs/heads/" + target.Branch, ConfigurationLevel.Local);
     }
 
     static string? ConfigString(Repository repo, string key)

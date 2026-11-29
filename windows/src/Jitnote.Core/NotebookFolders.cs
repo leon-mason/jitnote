@@ -56,17 +56,56 @@ public static class NotebookFolders
         return null;
     }
 
+    /// <summary>
+    /// Why <paramref name="folder"/>, which the user already works in, cannot become a notebook of its own,
+    /// or null when it can. Nothing is written into it: it must already be a working copy, and it must not
+    /// be inside another notebook or have another notebook inside it.
+    /// </summary>
+    public static string? ExistingRepositoryProblem(string folder, IReadOnlyList<string>? otherNotebooks = null)
+    {
+        if (!Directory.Exists(folder)) return "找不到这个文件夹。";
+        var git = Path.Combine(folder, ".git");
+        if (!Directory.Exists(git))
+        {
+            // A worktree or submodule keeps its .git as a file pointing elsewhere; the rest of the app
+            // treats such a folder as gone, so it cannot be opened either.
+            return File.Exists(git)
+                ? "这个文件夹是别处的一个副本，记特现在打不开这样的文件夹。"
+                : "这个文件夹里没有版本记录，记特打不开它。想新建笔记本请用「新建」，想下载云端的请用「用已有的」。";
+        }
+        var path = Canonical(folder);
+        foreach (var other in (otherNotebooks ?? Array.Empty<string>()).Select(Canonical))
+        {
+            if (path == other
+                || path.StartsWith(other + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                || other.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                return "这个文件夹和另一个笔记本重叠（一个在另一个里面），不能同时打开。";
+        }
+        return null;
+    }
+
     public static bool IsMissing(string folder)
     {
         if (!Directory.Exists(folder)) return true;
         return !Directory.Exists(Path.Combine(folder, ".git"));
     }
 
-    public static string? RelocationProblem(string folder, string? originUrl, string expectedRemote, IReadOnlyList<string> otherNotebooks)
+    /// <summary>
+    /// Why <paramref name="folder"/> cannot take over as the folder of a notebook whose remote is
+    /// <paramref name="expectedRemote"/>, or null when it can. A notebook with no remote of its own
+    /// (<paramref name="expectedRemote"/> null) can only be recognised by the folder having no remote either.
+    /// </summary>
+    public static string? RelocationProblem(string folder, string? originUrl, string? expectedRemote, IReadOnlyList<string> otherNotebooks)
     {
         if (IsMissing(folder)) return "这个文件夹里没有笔记本。";
-        if (originUrl == null || RepoUrls.Key(originUrl) != RepoUrls.Key(expectedRemote))
+        if (expectedRemote == null)
+        {
+            if (originUrl != null) return "这个文件夹里是另一个笔记本，不是这一个。";
+        }
+        else if (originUrl == null || RepoUrls.Key(originUrl) != RepoUrls.Key(expectedRemote))
+        {
             return "这个文件夹里是另一个笔记本，不是这一个。";
+        }
         var path = Canonical(folder);
         if (otherNotebooks.Select(Canonical).Contains(path)) return "这个文件夹已经是另一个笔记本在用了。";
         return null;

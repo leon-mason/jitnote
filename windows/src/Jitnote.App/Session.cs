@@ -63,7 +63,9 @@ public sealed class Session
     }
 
     public Account? AccountOf(Notebook notebook) =>
-        State.Accounts.FirstOrDefault(account => account.Id == notebook.AccountId);
+        notebook.AccountId is { Length: > 0 } id
+            ? State.Accounts.FirstOrDefault(account => account.Id == id)
+            : null;
 
     public string FolderOf(Notebook notebook) => notebook.FolderPath ?? "";
 
@@ -156,7 +158,11 @@ public sealed class Session
 
     public async Task<IReadOnlyList<(RemoteRepo Repo, bool IsLocal)>> ListRemote(Account account, CancellationToken cancel = default)
     {
-        var local = State.Notebooks.Select(notebook => RepoUrls.Key(notebook.RemoteUrl)).ToHashSet();
+        var local = State.Notebooks
+            .Select(notebook => notebook.RemoteUrl)
+            .Where(url => !string.IsNullOrEmpty(url))
+            .Select(url => RepoUrls.Key(url!))
+            .ToHashSet();
         var repos = await hosting.ListRepos(account.Provider, Token(account), cancel);
         return repos.Select(repo => (repo, local.Contains(RepoUrls.Key(repo.CloneUrl)))).ToList();
     }
@@ -191,6 +197,38 @@ public sealed class Session
         Raise();
     }
 
+    /// <summary>
+    /// Opens a folder the user already works in as a notebook of its own. Nothing is downloaded, copied or
+    /// written into it, and it belongs to no account: it is uploaded with whatever it is already set up with.
+    /// </summary>
+    public Notebook OpenLocalFolder(string folder, string name = "")
+    {
+        folder = System.IO.Path.GetFullPath(folder);
+        var problem = NotebookFolders.ExistingRepositoryProblem(folder, State.Notebooks.Select(FolderOf).ToList());
+        if (problem != null) throw new SyncException(SyncErrorKind.Other, problem);
+        var trimmed = name.Trim();
+        var folderName = System.IO.Path.GetFileName(folder.TrimEnd(System.IO.Path.DirectorySeparatorChar));
+        var notebook = new Notebook
+        {
+            Id = Guid.NewGuid().ToString(),
+            Name = trimmed.Length > 0 ? trimmed : folderName.Length > 0 ? folderName : "笔记本",
+            Kind = NotebookKind.LOCAL_FOLDER,
+            AccountId = null,
+            RemoteUrl = Origin(folder),
+            Dir = "",
+            CreatedAt = AppJson.NowMillis(),
+            FolderPath = folder,
+            // The folder is the user's wherever it sits, so removing the notebook must never delete it.
+            FolderChosen = true,
+        };
+        State.Notebooks.Add(notebook);
+        State.CurrentNotebookId = notebook.Id;
+        SaveState();
+        OpenNotebook(notebook);
+        Raise();
+        return notebook;
+    }
+
     public void RemoveLocal(Notebook notebook)
     {
         if (Current?.Id == notebook.Id)
@@ -202,7 +240,7 @@ public sealed class Session
             OpenText = null;
             Saver = null;
         }
-        if (!notebook.FolderChosen)
+        if (!notebook.FolderChosen && notebook.Kind == NotebookKind.CLOUD)
         {
             var folder = FolderOf(notebook);
             if (folder.Length > 0 && System.IO.Directory.Exists(folder))
@@ -224,7 +262,8 @@ public sealed class Session
         var problem = NotebookFolders.RelocationProblem(folder, Origin(folder), notebook.RemoteUrl, OtherFolders(notebook));
         if (problem != null) throw new SyncException(SyncErrorKind.Other, problem);
         notebook.FolderPath = folder;
-        notebook.FolderChosen = !NotebookFolders.IsInDefaultRoot(folder);
+        // A local folder is the user's wherever it sits, so removing the notebook never deletes it.
+        notebook.FolderChosen = notebook.Kind == NotebookKind.LOCAL_FOLDER || !NotebookFolders.IsInDefaultRoot(folder);
         SaveState();
         if (Current?.Id == notebook.Id) OpenNotebook(notebook);
         Raise();
@@ -232,13 +271,16 @@ public sealed class Session
 
     public async Task Redownload(Notebook notebook, IProgress<string>? progress, CancellationToken cancel = default)
     {
+        if (notebook.Kind == NotebookKind.LOCAL_FOLDER)
+            throw new SyncException(SyncErrorKind.Other, "这个笔记本来就在这台电脑上，云端没有另一份可以下载。");
         var account = AccountOf(notebook) ?? throw new SyncException(SyncErrorKind.Auth, "请先连接云端账号");
+        var url = notebook.RemoteUrl ?? throw new SyncException(SyncErrorKind.Other, "这个笔记本没有云端地址");
         var target = FolderOf(notebook);
         var problem = NotebookFolders.RedownloadProblem(target, NotebookFolders.IsInDefaultRoot(target) || target.StartsWith(NotebookFolders.DefaultRoot, StringComparison.Ordinal));
         if (problem != null) throw new SyncException(SyncErrorKind.Other, problem);
         progress?.Report("正在下载笔记本…");
         ClearJunk(target);
-        await Task.Run(() => NotebookGit.Clone(notebook.RemoteUrl, target, CredentialsOf(account), null), cancel);
+        await Task.Run(() => NotebookGit.Clone(url, target, CredentialsOf(account), null), cancel);
         notebook.LastSyncAt = AppJson.NowMillis();
         notebook.LastSyncError = null;
         SaveState();
@@ -394,11 +436,12 @@ public sealed class Session
     public async Task DeleteItem(string path)
     {
         var notebook = NeedNotebook();
-        var account = AccountOf(notebook);
-        if (account != null)
+        var author = MaybeSyncAuthor(notebook);
+        if (author != null)
         {
-            var author = AuthorOf(account);
-            await Task.Run(() => Git(notebook).CommitPaths(new[] { path }, author, Device));
+            var git = Git(notebook);
+            git.WritesIdentity = notebook.Kind == NotebookKind.CLOUD;
+            await Task.Run(() => git.CommitPaths(new[] { path }, author, Device));
         }
         var full = FullPath(path);
         if (File.Exists(full)) File.Delete(full);
@@ -494,17 +537,19 @@ public sealed class Session
         {
             foreach (var pair in extra) Choices[pair.Key] = pair.Value;
         }
-        var account = AccountOf(notebook) ?? throw new SyncException(SyncErrorKind.Auth, "请先连接云端账号");
+        var account = AccountOf(notebook);
         SaveOpen();
         Syncing = true;
         Status = "正在同步";
         Raise();
         try
         {
-            var author = AuthorOf(account);
-            var credentials = CredentialsOf(account);
+            var author = SyncAuthor(notebook);
+            var credentials = account != null ? CredentialsOf(account) : null;
+            var git = Git(notebook);
+            git.WritesIdentity = notebook.Kind == NotebookKind.CLOUD;
             var choices = Choices.Count == 0 ? null : new Dictionary<string, Side>(Choices);
-            var result = await Task.Run(() => Git(notebook).Sync(credentials, author, Device, choices));
+            var result = await Task.Run(() => git.Sync(credentials, author, Device, choices));
             notebook.LastSyncAt = AppJson.NowMillis();
             notebook.LastSyncError = null;
             if (result.Pending.Count > 0)
@@ -563,8 +608,9 @@ public sealed class Session
     public void Restore(string path, string commit)
     {
         var notebook = NeedNotebook();
-        var account = AccountOf(notebook) ?? throw new SyncException(SyncErrorKind.Auth, "请先连接云端账号");
-        Git(notebook).Restore(path, commit, AuthorOf(account), Device);
+        var git = Git(notebook);
+        git.WritesIdentity = notebook.Kind == NotebookKind.CLOUD;
+        git.Restore(path, commit, SyncAuthor(notebook), Device);
         ReloadOpenFromDisk();
         RefreshTree();
         TouchUnsynced();
@@ -737,6 +783,26 @@ public sealed class Session
     Credentials CredentialsOf(Account account) => new(account.Login, Token(account));
 
     static Author AuthorOf(Account account) => new(account.Login, account.Email);
+
+    /// <summary>
+    /// Who this notebook's versions are named after: the account it belongs to, or, for a folder the user
+    /// already works in, that folder's own setting and then this computer's.
+    /// </summary>
+    Author SyncAuthor(Notebook notebook)
+    {
+        if (AccountOf(notebook) is Account account) return AuthorOf(account);
+        if (notebook.Kind != NotebookKind.LOCAL_FOLDER)
+            throw new SyncException(SyncErrorKind.Auth, "请先连接云端账号");
+        return new NotebookGit(FolderOf(notebook)).LocalAuthor() ?? throw new SyncException(SyncErrorKind.Other,
+            "不知道这次的修改该记在谁名下：没找到名字和邮箱。请先在这个文件夹原来的工具里，或者在这台电脑的设置里填一次，再来同步。");
+    }
+
+    /// <summary>The same for the version kept before a note is deleted: no name is not a reason to keep the delete from happening.</summary>
+    Author? MaybeSyncAuthor(Notebook notebook)
+    {
+        try { return SyncAuthor(notebook); }
+        catch (SyncException) { return null; }
+    }
 
     List<string> OtherFolders(Notebook notebook) =>
         State.Notebooks.Where(item => item.Id != notebook.Id).Select(FolderOf).ToList();
